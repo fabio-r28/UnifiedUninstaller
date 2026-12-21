@@ -1,0 +1,90 @@
+# End-to-end test against the built exe. Needs admin and CHANGES THE MACHINE:
+# run it only on a disposable VM or CI runner.  .\tests\e2e.ps1 -Exe .\dist\UnifiedUninstaller.exe
+param([string]$Exe = (Join-Path $PSScriptRoot '..\dist\UnifiedUninstaller.exe'))
+$ErrorActionPreference = 'Stop'
+$Exe = (Resolve-Path $Exe).Path
+$root = 'C:\WuuE2E'
+$app = "$root\Vendor\App"
+$arp = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall'
+$failures = 0
+
+function Invoke-Exe([string]$Arguments) {
+    $p = Start-Process -FilePath $Exe -ArgumentList $Arguments -Wait -PassThru -NoNewWindow -RedirectStandardOutput "$root\out.txt" -RedirectStandardError "$root\err.txt"
+    $out = (Get-Content "$root\out.txt", "$root\err.txt" -Raw) -join "`n"
+    Write-Host "> $Arguments`n$out`n(exit code $($p.ExitCode))"
+    return [pscustomobject]@{ Code = $p.ExitCode; Output = $out }
+}
+function Assert([bool]$Condition, [string]$Text) {
+    if ($Condition) { Write-Host "PASS  $Text" -ForegroundColor Green } else { Write-Host "FAIL  $Text" -ForegroundColor Red; $script:failures++ }
+}
+function New-Shortcut([string]$Path, [string]$Target) {
+    $s = (New-Object -ComObject WScript.Shell).CreateShortcut($Path); $s.TargetPath = $Target; $s.Save()
+}
+function New-ArpEntry([string]$Name, [hashtable]$Values) {
+    $k = New-Item -Path "$arp\$Name" -Force
+    foreach ($v in $Values.GetEnumerator()) { $null = New-ItemProperty -Path $k.PSPath -Name $v.Key -Value $v.Value -Force }
+}
+
+Remove-Item $root -Recurse -Force -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Path $app, "$root\Keep", "$root\Portable\Tool" -Force | Out-Null
+Set-Content "$root\Keep\keep.txt" 'must survive'
+Set-Content "$app\app.exe" 'fake'
+New-Item -ItemType Junction -Path "$app\junction" -Target "$root\Keep" | Out-Null
+Set-Content "$app\uninstall.cmd" "@reg delete `"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\WuuE2E`" /f >nul`r`n@echo done> $root\uninstalled.txt`r`n@exit /b 3010"
+New-ArpEntry 'WuuE2E' @{ DisplayName = 'WuuE2E Test App'; Publisher = 'WuuE2E Corp'; DisplayVersion = '1.0'
+    UninstallString = "`"$app\uninstall.cmd`" /interactive"; QuietUninstallString = "`"$app\uninstall.cmd`""; InstallLocation = $app }
+New-Item -Path 'HKLM:\SOFTWARE\WuuE2EVendor\App' -Force | New-ItemProperty -Name Setting -Value 1 | Out-Null
+New-Shortcut "$env:PUBLIC\Desktop\WuuE2E App.lnk" "$app\app.exe"
+New-Shortcut "$env:PUBLIC\Desktop\WuuE2E Other.lnk" "$env:windir\notepad.exe"
+
+# 1. Preview changes nothing
+$r = Invoke-Exe '-SoftwareName "WuuE2E Test*","Nothing*" -Silent -CleanupFiles -WhatIf'
+Assert ($r.Code -eq 0) 'preview exits with 0'
+Assert ((Test-Path "$arp\WuuE2E") -and (Test-Path $app)) 'preview changed nothing'
+
+# 2. Unsafe registry cleanup is rejected before anything runs
+$r = Invoke-Exe '-SoftwareName "WuuE2E Test*" -Silent -CleanupRegistryPath "HKLM:\SYSTEM\ControlSet001"'
+Assert ($r.Code -eq 3) 'unsafe registry path -> exit code 3'
+Assert (Test-Path "$arp\WuuE2E") 'nothing was uninstalled after the configuration error'
+
+# 3. Wrong command lines end with exit code 3 (PS2EXE itself would return 0 on a binding error)
+$r = Invoke-Exe '-SoftwareName "WuuE2E Test*" "WuuE2E Corp" -Silent -WhatIf'
+Assert ($r.Code -eq 3) 'stray positional value -> exit code 3'
+$r = Invoke-Exe '-SoftwareName "WuuE2E Test*" -Silent -CleanupRegistry -WhatIf'
+Assert ($r.Code -eq 3) 'unknown parameter (prefix of -CleanupRegistryPath) -> exit code 3'
+$r = Invoke-Exe '-SoftwareName "WuuE2E Test*" -Silent -TimeoutMinutes abc -WhatIf'
+Assert ($r.Code -eq 3) 'invalid -TimeoutMinutes -> exit code 3'
+Assert (Test-Path "$arp\WuuE2E") 'nothing was uninstalled after the wrong command lines'
+
+# 4. Real uninstall with cleanup
+$r = Invoke-Exe "-SoftwareName `"WuuE2E Test*`" -SoftwarePublisher `"WuuE2E*`" -Silent -CleanupFiles -CleanupRegistryPath `"HKLM:\SOFTWARE\WuuE2EVendor\App`" -LogPath $root\Logs"
+Assert ($r.Code -eq 0) 'uninstall exits with 0 (3010 = success, restart required)'
+Assert (Test-Path "$root\uninstalled.txt") 'QuietUninstallString was run'
+Assert (-not (Test-Path "$arp\WuuE2E")) 'uninstall entry is gone'
+Assert (-not (Test-Path $app)) 'install folder deleted'
+Assert (-not (Test-Path "$root\Vendor")) 'empty parent folder deleted'
+Assert (Test-Path "$root\Keep\keep.txt") 'junction target survived'
+Assert (-not (Test-Path 'HKLM:\SOFTWARE\WuuE2EVendor')) 'registry key and empty vendor key deleted'
+Assert (-not (Test-Path "$env:PUBLIC\Desktop\WuuE2E App.lnk")) 'dead shortcut deleted'
+Assert (Test-Path "$env:PUBLIC\Desktop\WuuE2E Other.lnk") 'unrelated shortcut kept'
+Assert ((Get-Content "$root\Logs\UnifiedUninstaller.log" -Raw) -match 'restart required') 'log file written'
+
+# 5. Unknown EXE uninstaller is skipped with -Silent
+Set-Content "$root\unknown.exe" 'MZ not an installer'
+New-ArpEntry 'WuuE2EUnknown' @{ DisplayName = 'WuuE2E Unknown'; UninstallString = "`"$root\unknown.exe`"" }
+$r = Invoke-Exe '-SoftwareName "WuuE2E Unknown" -Silent'
+Assert ($r.Code -eq 1 -and $r.Output -match 'no known silent uninstall method') 'unknown uninstaller skipped -> exit code 1'
+Remove-Item "$arp\WuuE2EUnknown" -Force
+
+# 6. Portable app, and a protected folder
+Set-Content "$root\Portable\Tool\tool.exe" 'fake'
+New-Shortcut "$env:PUBLIC\Desktop\WuuE2E Tool.lnk" "$root\Portable\Tool\tool.exe"
+$r = Invoke-Exe "-PortablePath `"$root\Portable\Tool`""
+Assert ($r.Code -eq 0 -and -not (Test-Path "$root\Portable\Tool")) 'portable folder deleted'
+Assert (-not (Test-Path "$env:PUBLIC\Desktop\WuuE2E Tool.lnk")) 'portable shortcut deleted'
+$r = Invoke-Exe '-PortablePath "C:\Program Files","C:\Users\*\AppData\Local"'
+Assert ($r.Code -eq 1 -and (Test-Path 'C:\Program Files')) 'protected folders refused'
+
+Remove-Item $root, "$env:PUBLIC\Desktop\WuuE2E Other.lnk" -Recurse -Force -ErrorAction SilentlyContinue
+if ($failures) { throw "$failures end-to-end check(s) failed." }
+Write-Host 'All end-to-end checks passed.' -ForegroundColor Green

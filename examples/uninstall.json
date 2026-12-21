@@ -1,0 +1,32 @@
+{
+  "Silent": true,
+  "StopProcesses": true,
+  "TimeoutMinutes": 30,
+  "Software": [
+    {
+      "Name": "Contoso Designer*",
+      "Publisher": "Contoso*",
+      "Version": "8.*",
+      "CleanupFiles": true,
+      "CleanupFilesPath": [
+        "C:\\ProgramData\\Contoso\\Designer"
+      ],
+      "CleanupRegistryPath": [
+        "HKLM:\\SOFTWARE\\Contoso\\Designer",
+        "HKU:\\*\\Software\\Contoso\\Designer"
+      ]
+    },
+    {
+      "Name": "Fabrikam Viewer*",
+      "Publisher": "Fabrikam*"
+    }
+  ],
+  "Appx": [
+    "Microsoft.BingNews",
+    "Microsoft.GetHelp"
+  ],
+  "Portable": [
+    "C:\\Tools\\PuTTY",
+    "C:\\Users\\*\\AppData\\Local\\PuTTY"
+  ]
+}
