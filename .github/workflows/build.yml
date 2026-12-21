@@ -62,13 +62,23 @@ jobs:
           [IO.File]::WriteAllText("$PWD\dist\UnifiedUninstaller.ps1", $source, [Text.Encoding]::ASCII)
 
           Install-Module ps2exe -RequiredVersion $env:PS2EXE_VERSION -Force -Scope CurrentUser
-          # PS2EXE only prints an error when PowerShell rejects the command line (unknown parameter, missing value)
-          # and exits with 0, so a deployment tool would report success. Patch the host to exit with 3 instead.
+          # Patch the PS2EXE host:
+          # 1. It only prints an error when PowerShell rejects the command line (unknown parameter, missing value)
+          #    and exits with 0, so a deployment tool would report success. Exit with 3 instead.
+          # 2. It answers -? itself with the short Get-Help view. Run the script with -Help instead, also for /?.
           $ps2exe = Join-Path (Get-Module ps2exe -ListAvailable | Where-Object Version -eq $env:PS2EXE_VERSION).ModuleBase 'ps2exe.ps1'
-          $old = 'ui.WriteErrorLine(posh.InvocationStateInfo.Reason.Message);'
           $code = [IO.File]::ReadAllText($ps2exe)
-          if ($code.Split([string[]]@($old), 'None').Count -ne 2) { throw "PS2EXE patch point not found in $ps2exe" }
-          [IO.File]::WriteAllText($ps2exe, $code.Replace($old, '{ ' + $old + ' me.ExitCode = 3; }'), [Text.UTF8Encoding]::new($true))
+          $old = 'ui.WriteErrorLine(posh.InvocationStateInfo.Reason.Message);'
+          $patches = [ordered]@{
+            $old = '{ ' + $old + ' me.ExitCode = 3; }'
+            'string.Compare(s, "-?", true) == 0' = 'string.Compare(s, "-?", true) == 0 || s == "/?"'
+            'posh.AddScript("function " + System.AppDomain.CurrentDomain.FriendlyName + "{" + script + "}; Get-Help " + System.AppDomain.CurrentDomain.FriendlyName + " " + sHelp + " | Out-String");' = 'posh.AddScript(script); posh.AddParameter("Help");'
+          }
+          foreach ($p in $patches.GetEnumerator()) {
+            if ($code.Split([string[]]@($p.Key), 'None').Count -ne 2) { throw "PS2EXE patch point not found in ${ps2exe}: $($p.Key)" }
+            $code = $code.Replace($p.Key, $p.Value)
+          }
+          [IO.File]::WriteAllText($ps2exe, $code, [Text.UTF8Encoding]::new($true))
           Invoke-PS2EXE -inputFile dist\UnifiedUninstaller.ps1 -outputFile dist\UnifiedUninstaller.exe `
             -iconFile assets\icon.ico -noConfigFile -version "$($version -replace '-.*$').0" `
             -title 'Silent Unified Uninstaller for Windows' -product 'UnifiedUninstaller' `
@@ -84,6 +94,10 @@ jobs:
           # Smoke test: the exe starts, shows its help and exits with 0.
           $help = & .\dist\UnifiedUninstaller.exe -Help | Out-String
           if ($LASTEXITCODE -ne 0 -or $help -notmatch 'SoftwareName') { throw "Exe smoke test failed ($LASTEXITCODE): $help" }
+          foreach ($arg in '-?', '/?') {
+            $other = & .\dist\UnifiedUninstaller.exe $arg | Out-String
+            if ($LASTEXITCODE -ne 0 -or $other -ne $help) { throw "Exe $arg does not show the -Help text ($LASTEXITCODE): $other" }
+          }
           # Called exactly like cmd.exe/baramundi do: the list must arrive as two names (preview only).
           $p = Start-Process dist\UnifiedUninstaller.exe -ArgumentList '-SoftwareName "NoSuchApp, Inc*","NoSuchApp2*" -WhatIf' `
             -Wait -PassThru -NoNewWindow -RedirectStandardOutput smoke.txt
@@ -121,7 +135,7 @@ jobs:
           $notes = @"
           Download ``UnifiedUninstaller.exe``, or ``UnifiedUninstaller.ps1`` to run it with Windows PowerShell 5.1. Neither needs an installation.
 
-          Quick start: ``UnifiedUninstaller.exe -SoftwareName "7-Zip*" -Silent -WhatIf``. The [README](https://github.com/$env:GITHUB_REPOSITORY#readme) has the tutorials.
+          Quick start: ``UnifiedUninstaller.exe -SoftwareName "Contoso App*" -Silent -WhatIf``. The [README](https://github.com/$env:GITHUB_REPOSITORY#readme) has the tutorials.
 
           Check the download against ``SHA256SUMS.txt``, or with ``gh attestation verify UnifiedUninstaller.exe -R $env:GITHUB_REPOSITORY``.
           "@

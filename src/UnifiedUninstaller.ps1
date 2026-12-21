@@ -13,21 +13,23 @@
       2. Windows Installer: msiexec /x {ProductCode} /qn /norestart
       3. Autodesk ODIS (-q), Inno Setup (/VERYSILENT /SUPPRESSMSGBOXES /NORESTART), NSIS (/S)
     Software without a known silent method is skipped and reported. It is never started with a UI.
+    In a JSON file, "UninstallArguments" names the switches for one product yourself.
 
     Cleanup runs after all uninstallers, and only for software whose uninstall fully succeeded.
     Every folder and registry key is checked against protected locations before it is deleted.
     -WhatIf previews every action without changing anything.
 
-    If the baramundi Management Agent is installed, the final status is also written to the
-    baramundi server log through BMACmd.exe.
+    The final status goes to the Windows Application event log (source UnifiedUninstaller) and,
+    if the baramundi Management Agent is installed, to the baramundi server log through BMACmd.exe.
 
     Exit codes:
-      0  Success, or nothing matched the filters
-      1  Nothing succeeded
-      2  Partly successful
-      3  Configuration error
-      4  Cleanup error
-      5  Unexpected internal error
+      0     Success, or nothing matched the filters
+      1     Nothing succeeded
+      2     Partly successful
+      3     Configuration error
+      4     Cleanup error
+      5     Unexpected internal error
+      3010  Success, restart required (only with -PassRestartCode)
 
 .PARAMETER SoftwareName
     DisplayName pattern(s). Wildcards * and ? are allowed.
@@ -61,8 +63,15 @@
 .PARAMETER TimeoutMinutes
     Maximum run time per uninstaller, including the setup processes it starts. Default: 60.
 
+.PARAMETER PassRestartCode
+    Exit with 3010 instead of 0 when an uninstaller asked for a restart, so that Intune or
+    ConfigMgr can schedule it.
+
 .PARAMETER CleanupFiles
     After a successful uninstall, delete the InstallLocation folders of the removed software.
+    For Windows Installer products also their component folders and registry keys that no other
+    product uses. Then remove orphaned references into the deleted folders: Run entries,
+    App Paths, services, scheduled tasks, firewall rules and leftover uninstall entries.
 
 .PARAMETER CleanupFilesPath
     After a successful uninstall, delete these files or folders (recursively, wildcards allowed).
@@ -80,7 +89,7 @@
     Folder for the log files. Implies -Log.
 
 .PARAMETER Help
-    Show this help. Get-Help and -? show the same text.
+    Show this help. -h does the same, and so do -? and /? in the exe.
 
 .EXAMPLE
     UnifiedUninstaller.exe -SoftwareName "7-Zip*" -Silent -WhatIf
@@ -130,6 +139,7 @@ param(
     [switch]$StopProcesses,
     [ValidateRange(1, 1440)]
     [int]$TimeoutMinutes = 60,
+    [switch]$PassRestartCode,
     [switch]$CleanupFiles,
     [string[]]$CleanupFilesPath,
     [string[]]$CleanupRegistryPath,
@@ -147,15 +157,20 @@ $LogFile = $null
 $LogDir = $null
 $BmaCmd = $null
 $RebootRequired = $false
+$PassRestart = $false
+$MsiComponents = @{}
 $ShortcutRoots = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 
 #region Output and results
 
 function Write-Line {
-    param([AllowEmptyString()][string]$Text = '', [ValidateSet('Info', 'Warn', 'Error')][string]$Level = 'Info')
+    param([AllowEmptyString()][string]$Text = '', [ValidateSet('Info', 'Ok', 'Warn', 'Fail', 'Error')][string]$Level = 'Info')
 
-    if ($Level -eq 'Error') { [Console]::Error.WriteLine($Text) }
+    # Error goes to stderr, all other levels to stdout; Ok green, Warn yellow, Fail and Error red
+    if ($Level -eq 'Error') { [Console]::ForegroundColor = 'Red'; [Console]::Error.WriteLine($Text); [Console]::ResetColor() }
+    elseif ($Level -eq 'Ok') { Write-Host $Text -ForegroundColor Green }
     elseif ($Level -eq 'Warn') { Write-Host $Text -ForegroundColor Yellow }
+    elseif ($Level -eq 'Fail') { Write-Host $Text -ForegroundColor Red }
     else { Write-Host $Text }
 
     if ($script:LogFile) {
@@ -190,13 +205,15 @@ function Test-ShouldProcess {
 
 function Get-ExitCode {
     # Cleanup results only decide exit code 4; 1 and 2 are about the uninstalls themselves.
-    param([object[]]$Results, [bool]$Preview)
+    # Restart: an uninstaller asked for a restart and -PassRestartCode is set.
+    param([object[]]$Results, [bool]$Preview, [bool]$Restart)
     if ($Preview) { return 0 }
     if (@($Results | Where-Object { $_.Type -eq 'Cleanup' -and $_.Status -eq 'Failed' }).Count) { return 4 }
     $failed = @($Results | Where-Object { $_.Type -ne 'Cleanup' -and $_.Status -eq 'Failed' })
     $ok = @($Results | Where-Object { $_.Type -ne 'Cleanup' -and $_.Status -eq 'OK' })
     if ($failed.Count -and -not $ok.Count) { return 1 }
     if ($failed.Count) { return 2 }
+    if ($Restart) { return 3010 }
     return 0
 }
 
@@ -255,6 +272,27 @@ function Write-BmaLog {
     catch { Write-Line "baramundi BMACmd.exe failed: $($_.Exception.Message)" Warn }
 }
 
+function Write-EventLogEntry {
+    # Application log, source UnifiedUninstaller. Registering the source once needs admin rights.
+    param([int]$Type, [string]$Text)
+    if ($WhatIfPreference) { return }
+    $entryType, $eventId = switch ($Type) { 1 { 'Information', 1000 } 2 { 'Warning', 1001 } default { 'Error', 1002 } }
+    $message = ($Text -replace ' \| ', [Environment]::NewLine)
+    if ($message.Length -gt 30000) { $message = $message.Substring(0, 30000) }
+    try {
+        if (-not [Diagnostics.EventLog]::SourceExists($ToolName)) { [Diagnostics.EventLog]::CreateEventSource($ToolName, 'Application') }
+        [Diagnostics.EventLog]::WriteEntry($ToolName, $message, $entryType, $eventId)
+    }
+    catch { Write-Line "Event log entry not written: $($_.Exception.Message)" }
+}
+
+function Write-StatusLog {
+    # Type: 1 = info, 2 = warning, 4 = error
+    param([int]$Type, [string]$Text)
+    Write-EventLogEntry -Type $Type -Text $Text
+    Write-BmaLog -Type $Type -Text $Text
+}
+
 #endregion
 
 #region Configuration
@@ -287,7 +325,7 @@ function Repair-ListArgument {
 function Stop-WithConfigError {
     param([string]$Message)
     Write-Line "Configuration error: $Message" Error
-    Write-BmaLog -Type 4 -Text "$ToolName | ERROR | exit code 3 | $Message"
+    Write-StatusLog -Type 4 -Text "$ToolName | ERROR | exit code 3 | $Message"
     exit 3
 }
 
@@ -318,6 +356,7 @@ function Resolve-Plan {
         Groups = [System.Collections.Generic.List[object]]::new()
         Appx = @($Cli.AppxPackageName | Where-Object { $_ }); Portable = @($Cli.PortablePath | Where-Object { $_ })
         Silent = [bool]$Cli.Silent; StopProcesses = [bool]$Cli.StopProcesses; TimeoutMinutes = $Cli.TimeoutMinutes
+        PassRestartCode = [bool]$Cli.PassRestartCode
         CleanupFiles = [bool]$Cli.CleanupFiles; CleanupFilesPath = @($Cli.CleanupFilesPath | Where-Object { $_ })
         CleanupRegistryPath = @($Cli.CleanupRegistryPath | Where-Object { $_ })
     }
@@ -333,6 +372,7 @@ function Resolve-Plan {
 
         if ($json.Silent) { $plan.Silent = $true }
         if ($json.StopProcesses) { $plan.StopProcesses = $true }
+        if ($json.PassRestartCode) { $plan.PassRestartCode = $true }
         if ($null -ne $json.TimeoutMinutes) {
             $t = 0
             if (-not [int]::TryParse("$($json.TimeoutMinutes)", [ref]$t) -or $t -lt 1 -or $t -gt 1440) { Stop-WithConfigError '"TimeoutMinutes" must be 1-1440.' }
@@ -342,8 +382,12 @@ function Resolve-Plan {
         $plan.Portable = @($json.Portable | Where-Object { $_ })
         foreach ($item in @($json.Software | Where-Object { $_ })) {
             if ([string]::IsNullOrWhiteSpace($item.Name)) { Stop-WithConfigError 'Every "Software" entry needs a "Name".' }
+            if ($null -ne $item.UninstallArguments -and ($item.UninstallArguments -isnot [string] -or $item.UninstallArguments -match '[\r\n]')) {
+                Stop-WithConfigError "`"UninstallArguments`" of '$($item.Name)' must be one line of text."
+            }
             $plan.Groups.Add([pscustomobject]@{
                 Name = "$($item.Name)".Trim(); Publisher = $item.Publisher; Version = $item.Version
+                UninstallArguments = "$($item.UninstallArguments)".Trim()
                 CleanupFiles = [bool]$item.CleanupFiles
                 CleanupFilesPath = @($item.CleanupFilesPath | Where-Object { $_ })
                 CleanupRegistryPath = @($item.CleanupRegistryPath | Where-Object { $_ })
@@ -361,6 +405,7 @@ function Resolve-Plan {
         for ($i = 0; $i -lt $names.Count; $i++) {
             $plan.Groups.Add([pscustomobject]@{
                 Name = $names[$i]; Publisher = Get-ListValue $Cli.SoftwarePublisher $i; Version = Get-ListValue $Cli.SoftwareVersion $i
+                UninstallArguments = ''
                 CleanupFiles = $false; CleanupFilesPath = @(); CleanupRegistryPath = @()
             })
         }
@@ -480,6 +525,87 @@ function Test-MsiProductRegistered {
     return Test-Path -LiteralPath "Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Classes\Installer\Products\$(ConvertTo-PackedGuid $ProductCode)"
 }
 
+function Get-MsiComponentPaths {
+    # Key paths of all Windows Installer components, by packed product code. Windows Installer keeps
+    # them in UserData\<SID>\Components\<component>, one value per product that uses the component.
+    $map = @{}
+    $view = if ([Environment]::Is64BitOperatingSystem) { 'Registry64' } else { 'Default' }
+    try {
+        $userData = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', $view).OpenSubKey('SOFTWARE\Microsoft\Windows\CurrentVersion\Installer\UserData')
+        if (-not $userData) { return $map }
+        foreach ($sid in $userData.GetSubKeyNames()) {
+            $components = $userData.OpenSubKey("$sid\Components")
+            if (-not $components) { continue }
+            foreach ($name in $components.GetSubKeyNames()) {
+                $key = $components.OpenSubKey($name)
+                if (-not $key) { continue }
+                foreach ($product in $key.GetValueNames()) {
+                    if (-not $map.ContainsKey($product)) { $map[$product] = [System.Collections.Generic.List[object]]::new() }
+                    $map[$product].Add([pscustomobject]@{ Sid = $sid; KeyPath = "$($key.GetValue($product))" })
+                }
+                $key.Dispose()
+            }
+            $components.Dispose()
+        }
+        $userData.Dispose()
+    }
+    catch { Write-Line "Cannot read the Windows Installer component list: $($_.Exception.Message)" Warn }
+    return $map
+}
+
+function ConvertFrom-MsiKeyPath {
+    # A component key path as the folder of a file, or as the registry key that holds a value.
+    # Registry key paths look like 22:\SOFTWARE\Vendor\Product\Value (02/22 = HKLM 32/64-bit, 01/21 = HKCU).
+    param([string]$KeyPath, [string]$Sid, [bool]$Is64BitOs = [Environment]::Is64BitOperatingSystem)
+    if ($KeyPath -match '^[A-Za-z]:\\') {
+        $folder = $KeyPath.Substring(0, $KeyPath.LastIndexOf('\'))
+        if ($folder -match '^[A-Za-z]:\\.') { return [pscustomobject]@{ Kind = 'Folder'; Path = $folder } }
+        return $null
+    }
+    if ($KeyPath -notmatch '^(?<root>[02][0-3]):\\?(?<key>.+)\\[^\\]*$') { return $null }
+    $code = [int]$Matches.root; $root = $code % 20; $key = $Matches.key
+    if ($key -notmatch '(?i)^SOFTWARE\\(?!WOW6432Node\\)[^\\]+\\[^\\]+') { return $null } # SOFTWARE\Vendor\Product at least
+    if ($root -eq 2) {
+        if ($Is64BitOs -and $code -lt 20) { $key = $key -replace '(?i)^SOFTWARE\\', 'SOFTWARE\WOW6432Node\' }
+        return [pscustomobject]@{ Kind = 'Registry'; Path = "HKLM:\$key" }
+    }
+    if ($root -eq 1 -and $Sid -match '^S-1-5-21-[\d-]+$') { return [pscustomobject]@{ Kind = 'Registry'; Path = "HKU:\$Sid\$key" } }
+    return $null
+}
+
+function Get-MsiLeftovers {
+    # Folders and registry keys of removed MSI products that no other product and no permanent
+    # component uses. Returns the top-most ones only.
+    param([hashtable]$Components, [string[]]$Products, [string[]]$RemovedProducts)
+    $packed = @($Products | Where-Object { $_ } | ForEach-Object { ConvertTo-PackedGuid $_ })
+    if (-not $packed.Count) { return @() }
+    $removed = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($p in $RemovedProducts) { if ($p) { [void]$removed.Add((ConvertTo-PackedGuid $p)) } }
+    $own = @(foreach ($p in $packed) { foreach ($c in @($Components[$p])) { if ($c) { ConvertFrom-MsiKeyPath $c.KeyPath $c.Sid } } })
+    if (-not $own.Count) { return @() }
+
+    # Other products' key paths: a cheap text filter first (there can be 100,000 of them), exact checks later.
+    $needles = @($own | ForEach-Object { if ($_.Kind -eq 'Folder') { $_.Path } else { $_.Path -replace '(?i)^.*?\\SOFTWARE\\(WOW6432Node\\)?', '' } } | Sort-Object -Unique)
+    $near = '(?i)(?:' + (($needles | ForEach-Object { [regex]::Escape($_) }) -join '|') + ')(?:\\|$)'
+    $others = @(foreach ($p in $Components.Keys) {
+            if ($removed.Contains($p)) { continue }
+            foreach ($c in $Components[$p]) { if ($c.KeyPath -match $near) { ConvertFrom-MsiKeyPath $c.KeyPath $c.Sid } }
+        })
+
+    foreach ($kind in 'Folder', 'Registry') {
+        $candidates = @($own | Where-Object Kind -eq $kind | ForEach-Object Path | Sort-Object { $_.Length }, { $_ } -Unique)
+        if (-not $candidates.Count) { continue }
+        $used = @($others | Where-Object Kind -eq $kind | ForEach-Object Path)
+        $selected = [System.Collections.Generic.List[string]]::new()
+        foreach ($c in $candidates) {
+            if (Test-PathBelow $c $selected) { continue }
+            if (@($used | Where-Object { Test-PathBelow $_ @($c) }).Count) { continue } # still used by another product
+            $selected.Add($c)
+            [pscustomobject]@{ Kind = $kind; Path = $c }
+        }
+    }
+}
+
 #endregion
 
 #region Uninstall commands
@@ -591,7 +717,9 @@ function Get-VendorSilentCommand {
 }
 
 function Get-UninstallCommand {
-    param($Entry, [switch]$Silent, [string]$MsiLogDir)
+    # ExtraArguments: switches the admin named for this product ("UninstallArguments" in JSON).
+    # They are added to the UninstallString (or, for MSI, to the msiexec call) and count as silent.
+    param($Entry, [switch]$Silent, [string]$MsiLogDir, [string]$ExtraArguments)
 
     $quiet = $Entry.QuietUninstallString
     $normal = $Entry.UninstallString
@@ -601,7 +729,11 @@ function Get-UninstallCommand {
     $isMsi = $productCode -and ($Entry.WindowsInstaller -or $looksMsi -or (Test-MsiProductRegistered $productCode))
 
     $line = $null; $method = $null
-    if (-not $Silent) {
+    $base = if ($normal) { $normal } else { $quiet }
+    if ($ExtraArguments -and $base -and -not $isMsi -and $base -notmatch '(?i)\bmsiexec(\.exe)?\b|\.msi"?(\s|$)') {
+        $line, $method = "$base $ExtraArguments", 'UninstallString + UninstallArguments'
+    }
+    elseif (-not $Silent) {
         if ($normal) { $line, $method = $normal, 'UninstallString' }
         elseif ($quiet) { $line, $method = $quiet, 'QuietUninstallString' }
     }
@@ -625,6 +757,7 @@ function Get-UninstallCommand {
         }
         $file = "$env:SystemRoot\System32\msiexec.exe"
         $arguments = Format-MsiArguments -Arguments $arguments -ProductCode $productCode -Silent:$Silent -LogFile $msiLog
+        if ($ExtraArguments) { $arguments = "$arguments $ExtraArguments"; $method = "$method + UninstallArguments" }
         $isMsiCommand = $true
     }
     elseif ($cmd.File -match '(?i)\.(cmd|bat)$') {
@@ -817,7 +950,8 @@ function Get-UsedFolders {
 
 function Remove-Folder {
     # Deletes one resolved path with every safety check. Returns $true when it is gone.
-    param([string]$Path, [string]$Type, [string[]]$UsedFolders, [switch]$StopProcesses, [switch]$RemoveEmptyParent)
+    # SkipUnsafe: for folders found automatically, a refused folder is kept without an error.
+    param([string]$Path, [string]$Type, [string[]]$UsedFolders, [switch]$StopProcesses, [switch]$RemoveEmptyParent, [switch]$SkipUnsafe)
 
     $reason = $null
     try { $Path = Get-RealPath $Path } catch { $reason = $_.Exception.Message }
@@ -829,6 +963,7 @@ function Remove-Folder {
         $user = @($UsedFolders | Where-Object { $_ -ieq $Path -or $_.StartsWith("$Path\", [StringComparison]::OrdinalIgnoreCase) }) | Select-Object -First 1
         if ($user) { $reason = "still used by installed software ($user)" }
     }
+    if ($reason -and $SkipUnsafe) { Write-Line "  Kept: $Path - $reason"; return $false }
     if ($reason) {
         Write-Line "  Not deleted: $Path - $reason" Warn
         Add-Result -Type $Type -Name $Path -Status Failed -Message "Not deleted: $reason"
@@ -844,7 +979,7 @@ function Remove-Folder {
         [void]$script:ShortcutRoots.Add($Path)
     }
     catch {
-        Write-Line "  Delete failed: $Path - $($_.Exception.Message)" Warn
+        Write-Line "  Delete failed: $Path - $($_.Exception.Message)" Fail
         Add-Result -Type $Type -Name $Path -Status Failed -Message $_.Exception.Message
         return $false
     }
@@ -860,13 +995,13 @@ function Remove-Folder {
 }
 
 function Invoke-FileCleanup {
-    param([string[]]$Patterns, [string[]]$UsedFolders, [string]$Type = 'Cleanup', [switch]$StopProcesses)
+    param([string[]]$Patterns, [string[]]$UsedFolders, [string]$Type = 'Cleanup', [switch]$StopProcesses, [switch]$SkipUnsafe)
     foreach ($pattern in @($Patterns | Where-Object { $_ } | Sort-Object -Unique)) {
         try { $targets = @(Resolve-PathPattern $pattern) }
         catch { Add-Result -Type $Type -Name $pattern -Status Failed -Message $_.Exception.Message; continue }
         if (-not $targets.Count) { Write-Line "  Not present: $pattern"; continue }
         foreach ($target in $targets) {
-            [void](Remove-Folder -Path $target -Type $Type -UsedFolders $UsedFolders -StopProcesses:$StopProcesses -RemoveEmptyParent)
+            [void](Remove-Folder -Path $target -Type $Type -UsedFolders $UsedFolders -StopProcesses:$StopProcesses -RemoveEmptyParent -SkipUnsafe:$SkipUnsafe)
         }
     }
 }
@@ -937,7 +1072,7 @@ function Invoke-RegistryCleanup {
                 Add-Result -Type Cleanup -Name $name -Status OK -Message 'Deleted'
             }
             catch {
-                Write-Line "  Delete failed: $name - $($_.Exception.Message)" Warn
+                Write-Line "  Delete failed: $name - $($_.Exception.Message)" Fail
                 Add-Result -Type Cleanup -Name $name -Status Failed -Message $_.Exception.Message
                 continue
             }
@@ -979,6 +1114,7 @@ function Remove-DeadShortcuts {
     }
     try { $shell = New-Object -ComObject WScript.Shell } catch { Write-Line "Shortcut cleanup skipped: $($_.Exception.Message)" Warn; return }
 
+    $shown = $false
     foreach ($link in @(Get-ChildItem -Path $folders -Filter *.lnk -Recurse -File -Force -ErrorAction SilentlyContinue)) {
         try { $target = $shell.CreateShortcut($link.FullName).TargetPath } catch { continue }
         # Empty target = advertised MSI shortcut, which Windows Installer removes itself.
@@ -986,13 +1122,145 @@ function Remove-DeadShortcuts {
         if (-not (Test-ShouldProcess -Target $link.FullName -Action 'Delete shortcut' -Type Cleanup -Name $link.FullName)) { continue }
         try {
             Remove-Item -LiteralPath $link.FullName -Force -Confirm:$false -ErrorAction Stop
-            Write-Line "  Deleted shortcut: $($link.FullName)"
+            if (-not $shown) { Write-Line 'Shortcuts'; $shown = $true }
+            Write-Line "  Deleted: $($link.FullName)"
             Add-Result -Type Cleanup -Name $link.FullName -Status OK -Message 'Shortcut deleted'
             $dir = $link.DirectoryName
             try { if ($dir -match '\\Start Menu\\Programs\\.+' -and -not @(Get-ChildItem -LiteralPath $dir -Force).Count) { [IO.Directory]::Delete($dir, $false) } } catch { }
         }
         catch { Add-Result -Type Cleanup -Name $link.FullName -Status Failed -Message $_.Exception.Message }
     }
+    if ($shown) { Write-Line '' }
+}
+
+#endregion
+
+#region Orphaned references
+
+function Get-CommandFile {
+    # The absolute file of a command line, or $null.
+    param([string]$CommandLine)
+    if (-not $CommandLine) { return $null }
+    try { $file = (Split-CommandLine $CommandLine).File } catch { return $null }
+    if ($file -match '^[A-Za-z]:\\') { return $file }
+    return $null
+}
+
+function Test-OrphanedTarget {
+    # True if the file was inside a removed folder and is gone now.
+    param([string]$File, [string[]]$Roots)
+    return [bool]($File -and (Test-PathBelow $File $Roots) -and -not (Test-Path -LiteralPath $File))
+}
+
+function Remove-OrphanedItem {
+    param([string]$Kind, [string]$Name, [string]$Target, [scriptblock]$Remove)
+    if (-not $script:OrphanHeader) { Write-Line 'Orphaned references'; $script:OrphanHeader = $true }
+    if (-not (Test-ShouldProcess -Target $Name -Action "Remove orphaned $Kind (target $Target is gone)" -Type Cleanup -Name $Name)) { return }
+    try {
+        & $Remove
+        Write-Line "  Removed: $Name"
+        Add-Result -Type Cleanup -Name $Name -Status OK -Message "Orphaned $Kind removed"
+    }
+    catch {
+        Write-Line "  Cannot remove: $Name - $($_.Exception.Message)" Fail
+        Add-Result -Type Cleanup -Name $Name -Status Failed -Message $_.Exception.Message
+    }
+}
+
+function Remove-OrphanedReferences {
+    # Removes entries that start a file which was inside a removed folder and is gone now:
+    # Run/RunOnce values, App Paths, uninstall entries, services, scheduled tasks and firewall rules.
+    # Each scope is checked and cleaned before the next, so keys shared by both registry views are seen once.
+    param([string[]]$Roots)
+    $validRoots = @($Roots | Where-Object { $_ -and -not (Get-SafeDeleteError $_) })
+    if (-not $validRoots.Count) { return }
+    $script:OrphanHeader = $false
+
+    $scopes = [System.Collections.Generic.List[object]]::new()
+    $views = if ([Environment]::Is64BitOperatingSystem) { 'Registry64', 'Registry32' } else { , 'Default' }
+    foreach ($view in $views) {
+        $label = if ($view -eq 'Registry32') { 'HKLM\SOFTWARE\WOW6432Node' } else { 'HKLM\SOFTWARE' }
+        $scopes.Add(@([Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', $view), 'SOFTWARE', $label))
+    }
+    try {
+        $users = [Microsoft.Win32.RegistryKey]::OpenBaseKey('Users', 'Default')
+        foreach ($sid in $users.GetSubKeyNames() -match '^S-1-5-21-[\d-]+$') { $scopes.Add(@($users, "$sid\Software", "HKU\$sid\Software")) }
+    }
+    catch { Write-Line "Cannot read HKEY_USERS: $($_.Exception.Message)" Warn }
+
+    $cv = 'Microsoft\Windows\CurrentVersion'
+    foreach ($s in $scopes) {
+        $base, $prefix, $label = $s
+        try {
+            foreach ($run in 'Run', 'RunOnce') {
+                $key = $base.OpenSubKey("$prefix\$cv\$run", $true)
+                if (-not $key) { continue }
+                foreach ($value in $key.GetValueNames()) {
+                    $file = Get-CommandFile "$($key.GetValue($value))"
+                    if (-not (Test-OrphanedTarget $file $validRoots)) { continue }
+                    Remove-OrphanedItem -Kind "$run entry" -Name "$label\$cv\$run\$value" -Target $file -Remove {
+                        $key.DeleteValue($value)
+                        foreach ($approved in 'Run', 'Run32') {
+                            $k = $base.OpenSubKey("$prefix\$cv\Explorer\StartupApproved\$approved", $true)
+                            if ($k) { $k.DeleteValue($value, $false); $k.Dispose() }
+                        }
+                    }.GetNewClosure()
+                }
+                $key.Dispose()
+            }
+            foreach ($list in 'App Paths', 'Uninstall') {
+                $key = $base.OpenSubKey("$prefix\$cv\$list", $true)
+                if (-not $key) { continue }
+                foreach ($name in $key.GetSubKeyNames()) {
+                    $sub = $key.OpenSubKey($name)
+                    if (-not $sub) { continue }
+                    $file = if ($list -eq 'App Paths') { [Environment]::ExpandEnvironmentVariables("$($sub.GetValue(''))".Trim().Trim('"')) }
+                    else { Get-CommandFile $(if ("$($sub.GetValue('UninstallString'))") { "$($sub.GetValue('UninstallString'))" } else { "$($sub.GetValue('QuietUninstallString'))" }) }
+                    $sub.Dispose()
+                    if (-not (Test-OrphanedTarget $file $validRoots)) { continue }
+                    $kind = if ($list -eq 'App Paths') { 'App Paths entry' } else { 'uninstall entry' }
+                    Remove-OrphanedItem -Kind $kind -Name "$label\$cv\$list\$name" -Target $file -Remove { $key.DeleteSubKeyTree($name) }.GetNewClosure()
+                }
+                $key.Dispose()
+            }
+        }
+        catch { Write-Line "Cannot check $label for orphaned entries: $($_.Exception.Message)" Warn }
+    }
+
+    foreach ($service in @(Get-CimInstance Win32_Service -Property Name, PathName -ErrorAction SilentlyContinue)) {
+        $file = Get-CommandFile $service.PathName
+        if (-not (Test-OrphanedTarget $file $validRoots)) { continue }
+        $serviceName = $service.Name
+        Remove-OrphanedItem -Kind 'service' -Name "Service $serviceName" -Target $file -Remove {
+            $out = & sc.exe delete $serviceName 2>&1
+            if ($LASTEXITCODE -ne 0) { throw "sc.exe delete returned $LASTEXITCODE`: $out" }
+        }.GetNewClosure()
+    }
+
+    try { $tasks = @(Get-ScheduledTask -ErrorAction Stop) } catch { $tasks = @() }
+    foreach ($task in $tasks) {
+        $files = @($task.Actions | Where-Object { $_.Execute } | ForEach-Object { [Environment]::ExpandEnvironmentVariables($_.Execute.Trim().Trim('"')) })
+        # Only when every program the task starts is gone.
+        if (-not $files.Count -or @($files | Where-Object { -not (Test-OrphanedTarget $_ $validRoots) }).Count) { continue }
+        $taskName = $task.TaskName; $taskPath = $task.TaskPath
+        Remove-OrphanedItem -Kind 'scheduled task' -Name "Scheduled task $taskPath$taskName" -Target $files[0] -Remove {
+            Unregister-ScheduledTask -TaskName $taskName -TaskPath $taskPath -Confirm:$false -ErrorAction Stop
+        }.GetNewClosure()
+    }
+
+    # Local firewall rules only; rules from Group Policy are stored elsewhere and stay.
+    $rules = 'Registry::HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules'
+    $ruleKey = Get-Item -LiteralPath $rules -ErrorAction SilentlyContinue
+    foreach ($id in @(if ($ruleKey) { $ruleKey.GetValueNames() })) {
+        if ("$($ruleKey.GetValue($id))" -notmatch '\|App=(?<app>[^|]+)\|') { continue }
+        $file = [Environment]::ExpandEnvironmentVariables($Matches.app)
+        if (-not (Test-OrphanedTarget $file $validRoots)) { continue }
+        $ruleId = $id
+        Remove-OrphanedItem -Kind 'firewall rule' -Name "Firewall rule $ruleId" -Target $file -Remove {
+            Remove-NetFirewallRule -Name $ruleId -ErrorAction Stop
+        }.GetNewClosure()
+    }
+    if ($script:OrphanHeader) { Write-Line '' }
 }
 
 #endregion
@@ -1017,8 +1285,8 @@ function Invoke-AppxRemoval {
         if (-not $found.Count) { Write-Line "  No package matches '$pattern'."; continue }
         foreach ($pkg in $found) {
             if (-not (Test-ShouldProcess -Target $pkg.Name -Action 'Remove AppX package for all users' -Type AppX -Name $pkg.Name)) { continue }
-            try { & $pkg.Remove $pkg.Id; Write-Line "  Removed: $($pkg.Name)"; Add-Result -Type AppX -Name $pkg.Name -Status OK }
-            catch { Write-Line "  Failed: $($pkg.Name) - $($_.Exception.Message)" Warn; Add-Result -Type AppX -Name $pkg.Name -Status Failed -Message $_.Exception.Message }
+            try { & $pkg.Remove $pkg.Id; Write-Line "  Removed: $($pkg.Name)" Ok; Add-Result -Type AppX -Name $pkg.Name -Status OK }
+            catch { Write-Line "  Failed: $($pkg.Name) - $($_.Exception.Message)" Fail; Add-Result -Type AppX -Name $pkg.Name -Status Failed -Message $_.Exception.Message }
         }
     }
     Write-Line ''
@@ -1033,6 +1301,7 @@ function Invoke-SoftwareGroup {
 
     $planned = $false; $succeeded = $false; $failed = $false
     $locations = [System.Collections.Generic.List[string]]::new()
+    $products = [System.Collections.Generic.List[string]]::new() # MSI product codes for the component cleanup
 
     foreach ($entry in $matched) {
         $name = "$($entry.DisplayName) $($entry.DisplayVersion)".Trim()
@@ -1046,10 +1315,11 @@ function Invoke-SoftwareGroup {
             Write-Line "  $name - already removed"
             [void]$Removed.Add($id)
             if ($entry.InstallLocation) { $locations.Add($entry.InstallLocation) }
+            if ($id -like 'MSI:*') { $products.Add($id.Substring(4)) }
             continue
         }
 
-        $command = Get-UninstallCommand -Entry $entry -Silent:$Plan.Silent -MsiLogDir $script:LogDir
+        $command = Get-UninstallCommand -Entry $entry -Silent:$Plan.Silent -MsiLogDir $script:LogDir -ExtraArguments $Group.UninstallArguments
         if (-not $command) {
             $why = if ($Plan.Silent) { 'no known silent uninstall method' } else { 'no uninstall command' }
             Write-Line "  $name - skipped: $why ($($entry.Source))" Warn
@@ -1060,7 +1330,11 @@ function Invoke-SoftwareGroup {
         $planned = $true
         if ($Plan.StopProcesses -and $entry.InstallLocation) { Stop-ProcessesInFolder $entry.InstallLocation }
         if (-not (Test-ShouldProcess -Target $name -Action "Uninstall ($($command.Method)): $($command.Display)" -Type Software -Name $name)) {
-            if ($WhatIfPreference) { [void]$Removed.Add($id); if ($entry.InstallLocation) { $locations.Add($entry.InstallLocation) } }
+            if ($WhatIfPreference) {
+                [void]$Removed.Add($id)
+                if ($entry.InstallLocation) { $locations.Add($entry.InstallLocation) }
+                if ($id -like 'MSI:*') { $products.Add($id.Substring(4)) }
+            }
             continue
         }
 
@@ -1074,16 +1348,17 @@ function Invoke-SoftwareGroup {
         if ($code -in 1641, 3010) { $script:RebootRequired = $true }
 
         if ($ok) {
-            Write-Line "    OK (exit code $code)"
+            Write-Line "    OK (exit code $code)" Ok
             Add-Result -Type Software -Name $name -Status OK -Code $code -Message $text
             $succeeded = $true
             [void]$Removed.Add($id)
             if ($entry.InstallLocation) { $locations.Add($entry.InstallLocation) }
+            if ($id -like 'MSI:*') { $products.Add($id.Substring(4)) }
             foreach ($root in (Get-UsedFolders @($entry))) { [void]$script:ShortcutRoots.Add($root) }
         }
         else {
             $hint = if ($null -ne $code) { $ExitCodeHints[[int]$code] }
-            Write-Line "    FAILED (exit code $code): $text" Warn
+            Write-Line "    FAILED (exit code $code): $text" Fail
             if ($hint) { Write-Line "    Hint: $hint" Warn }
             Add-Result -Type Software -Name $name -Status Failed -Code $code -Message $text -Hint $hint -Detail $command.MsiLog
             $failed = $true
@@ -1091,40 +1366,61 @@ function Invoke-SoftwareGroup {
     }
     Write-Line ''
     $eligible = $(if ($WhatIfPreference) { $planned } else { $succeeded }) -and -not $failed
-    return [pscustomobject]@{ Group = $Group; Eligible = $eligible; Locations = @($locations) }
+    return [pscustomobject]@{ Group = $Group; Eligible = $eligible; Locations = @($locations); Products = @($products) }
+}
+
+function Get-MsiCleanupTargets {
+    # Leftover component folders and registry keys of these MSI products that exist and may be cleaned.
+    param([string[]]$Products, [string[]]$RemovedProducts)
+    if (-not @($Products).Count -or -not $script:MsiComponents.Count) { return [pscustomobject]@{ Files = @(); Registry = @() } }
+    $leftovers = @(Get-MsiLeftovers -Components $script:MsiComponents -Products $Products -RemovedProducts $RemovedProducts)
+    $files = @($leftovers | Where-Object Kind -eq 'Folder' | ForEach-Object Path | Where-Object { Test-Path -LiteralPath $_ -PathType Container })
+    $keys = @($leftovers | Where-Object Kind -eq 'Registry' | ForEach-Object Path | Where-Object {
+            -not [Management.Automation.WildcardPattern]::ContainsWildcardCharacters($_) -and -not (Test-CleanupPattern $_ -Registry) -and
+            (Test-Path -LiteralPath (ConvertTo-RegistryProviderPath $_))
+        })
+    return [pscustomobject]@{ Files = $files; Registry = $keys }
 }
 
 function Invoke-Cleanup {
-    param([object[]]$GroupResults, $Plan, [object[]]$Remaining)
+    param([object[]]$GroupResults, $Plan, [object[]]$Remaining, [string[]]$RemovedProducts)
 
     $used = @(Get-UsedFolders $Remaining | Sort-Object -Unique)
     $jobs = @(foreach ($r in $GroupResults) {
             $g = $r.Group
+            $msi = if ($g.CleanupFiles) { Get-MsiCleanupTargets $r.Products $RemovedProducts }
             [pscustomobject]@{ Label = "'$($g.Name)'"; Eligible = $r.Eligible; Registry = $g.CleanupRegistryPath
-                Files = @($g.CleanupFilesPath) + @(if ($g.CleanupFiles) { $r.Locations | Where-Object { Test-Path -LiteralPath $_ } }) }
+                Files = @($g.CleanupFilesPath) + @(if ($g.CleanupFiles) { $r.Locations | Where-Object { Test-Path -LiteralPath $_ } })
+                MsiFiles = @($msi.Files); MsiRegistry = @($msi.Registry) }
         })
     if ($Plan.CleanupFiles -or $Plan.CleanupFilesPath.Count -or $Plan.CleanupRegistryPath.Count) {
+        $msi = if ($Plan.CleanupFiles) { Get-MsiCleanupTargets @($GroupResults | ForEach-Object { $_.Products }) $RemovedProducts }
         $jobs += [pscustomobject]@{
             Label = 'all software'; Eligible = $GroupResults.Count -and -not @($GroupResults | Where-Object { -not $_.Eligible }).Count
             Registry = $Plan.CleanupRegistryPath
             Files = @($Plan.CleanupFilesPath) + @(if ($Plan.CleanupFiles) { $GroupResults | ForEach-Object { $_.Locations } | Where-Object { Test-Path -LiteralPath $_ } })
+            MsiFiles = @($msi.Files); MsiRegistry = @($msi.Registry)
         }
     }
 
     foreach ($job in $jobs) {
         $files = @($job.Files | Where-Object { $_ })
         $keys = @($job.Registry | Where-Object { $_ })
-        if (-not ($files.Count -or $keys.Count)) { continue }
+        $msiFiles = @($job.MsiFiles | Where-Object { $_ -and $files -notcontains $_ })
+        $msiKeys = @($job.MsiRegistry | Where-Object { $_ })
+        if (-not ($files.Count -or $keys.Count -or $msiFiles.Count -or $msiKeys.Count)) { continue }
         if (-not $job.Eligible) { Write-Line "Cleanup for $($job.Label) skipped: the uninstall did not fully succeed." Warn; continue }
         Write-Line "Cleanup for $($job.Label)"
         Invoke-FileCleanup -Patterns $files -UsedFolders $used -StopProcesses:$Plan.StopProcesses
-        Invoke-RegistryCleanup -Paths $keys
+        if ($msiFiles.Count -or $msiKeys.Count) { Write-Line '  Windows Installer components:' }
+        Invoke-FileCleanup -Patterns $msiFiles -UsedFolders $used -StopProcesses:$Plan.StopProcesses -SkipUnsafe
+        Invoke-RegistryCleanup -Paths (@($keys) + @($msiKeys))
         Write-Line ''
     }
 }
 
 function Complete-Run {
-    $exitCode = Get-ExitCode -Results $script:Results -Preview $WhatIfPreference
+    $exitCode = Get-ExitCode -Results $script:Results -Preview $WhatIfPreference -Restart ($RebootRequired -and $PassRestart)
     $ok = @($script:Results | Where-Object { $_.Status -eq 'OK' })
     $failed = @($script:Results | Where-Object { $_.Status -eq 'Failed' })
     $preview = @($script:Results | Where-Object { $_.Status -eq 'Preview' })
@@ -1132,7 +1428,7 @@ function Complete-Run {
     Write-Line ('-' * 72)
     if ($WhatIfPreference) { Write-Line "Preview: $($preview.Count) planned action(s), nothing was changed." }
     Write-Line "Succeeded: $($ok.Count)   Failed: $($failed.Count)"
-    foreach ($r in $ok) { Write-Line "  OK      $($r.Type): $($r.Name)" }
+    foreach ($r in $ok) { Write-Line "  OK      $($r.Type): $($r.Name)" Ok }
     foreach ($r in $failed) {
         $code = if ($null -ne $r.Code) { " (exit code $($r.Code))" } else { '' }
         Write-Line "  FAILED  $($r.Type): $($r.Name)$code - $($r.Message)" Error
@@ -1146,14 +1442,15 @@ function Complete-Run {
         1 { 'Nothing succeeded' }
         2 { 'Partly successful' }
         4 { 'Cleanup error' }
+        3010 { 'Success, restart required' }
     }
-    Write-Line "Result: $status (exit code $exitCode)"
-
-    $bmaType = if ($exitCode -eq 0 -and -not $RebootRequired) { 1 } elseif ($exitCode -in 0, 2) { 2 } else { 4 }
+    $bmaType = if ($exitCode -eq 0 -and -not $RebootRequired) { 1 } elseif ($exitCode -in 0, 2, 3010) { 2 } else { 4 }
+    $level = @{ 1 = 'Ok'; 2 = 'Warn'; 4 = 'Fail' }[$bmaType]
+    Write-Line "Result: $status (exit code $exitCode)" $level
     $bmaText = "$ToolName | $status | exit code $exitCode"
     if ($ok.Count) { $bmaText += " | OK: $(($ok | ForEach-Object Name) -join ', ')" }
     if ($failed.Count) { $bmaText += " | Failed: $(($failed | ForEach-Object { "$($_.Name): $($_.Code) $($_.Message)" }) -join '; ')" }
-    Write-BmaLog -Type $bmaType -Text $bmaText
+    Write-StatusLog -Type $bmaType -Text $bmaText
     return $exitCode
 }
 
@@ -1173,6 +1470,17 @@ if ($MyInvocation.InvocationName -eq '.') { return } # dot-sourced by the tests:
 
 $Cmdlet = $PSCmdlet
 $ProtectedPaths = $null
+
+Write-Host @'
+ _   _       _  __ _          _ _   _       _           _        _ _
+| | | |_ __ (_)/ _(_) ___  __| | | | |_ __ (_)_ __  ___| |_ __ _| | | ___ _ __
+| | | | '_ \| | |_| |/ _ \/ _` | | | | '_ \| | '_ \/ __| __/ _` | | |/ _ \ '__|
+| |_| | | | | |  _| |  __/ (_| | |_| | | | | | | | \__ \ || (_| | | |  __/ |
+ \___/|_| |_|_|_| |_|\___|\__,_|\___/|_| |_|_|_| |_|___/\__\__,_|_|_|\___|_|
+
+Copyright (c) 2026 Fabio Rummel | https://github.com/fabio-r28/UnifiedUninstaller
+
+'@
 
 if ($Help) {
     $null = New-Item -Path "Function:\$ToolName" -Value $MyInvocation.MyCommand.ScriptBlock -Force
@@ -1219,14 +1527,26 @@ try {
     $cli = @{}
     foreach ($name in $listParams + 'InputFile') { $cli[$name] = @($PSBoundParameters[$name] | Where-Object { $_ }) }
     $cli.InputFile = $InputFile; $cli.Silent = $Silent; $cli.StopProcesses = $StopProcesses
-    $cli.TimeoutMinutes = $TimeoutMinutes; $cli.CleanupFiles = $CleanupFiles
+    $cli.TimeoutMinutes = $TimeoutMinutes; $cli.CleanupFiles = $CleanupFiles; $cli.PassRestartCode = $PassRestartCode
     $plan = Resolve-Plan $cli
+    $PassRestart = $plan.PassRestartCode
+    $cleanupFilesUsed = $plan.CleanupFiles -or @($plan.Groups | Where-Object CleanupFiles).Count
 
     Invoke-AppxRemoval -Patterns $plan.Appx
 
     $groupResults = @()
     if ($plan.Groups.Count) {
         $entries = @(Get-UninstallEntries)
+        # Read before the uninstalls: Windows Installer forgets a product's components when it is removed.
+        $msiMatched = $cleanupFilesUsed -and @($entries | Where-Object {
+                $e = $_; (Get-EntryIdentity $e) -like 'MSI:*' -and @($plan.Groups | Where-Object { Test-EntryMatch $e $_.Name $_.Publisher $_.Version }).Count
+            }).Count
+        if ($msiMatched) {
+            $watch = [Diagnostics.Stopwatch]::StartNew()
+            $MsiComponents = Get-MsiComponentPaths
+            Write-Line ("Windows Installer components read for the cleanup ({0:N1} s)." -f $watch.Elapsed.TotalSeconds)
+            Write-Line ''
+        }
         $processed = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
         $removed = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
         for ($i = 0; $i -lt $plan.Groups.Count; $i++) {
@@ -1241,14 +1561,18 @@ try {
         Invoke-FileCleanup -Patterns $plan.Portable -UsedFolders @(Get-UsedFolders $(if ($plan.Groups.Count) { $remaining } else { @(Get-UninstallEntries) })) -Type Portable -StopProcesses:$plan.StopProcesses
         Write-Line ''
     }
-    if ($plan.Groups.Count) { Invoke-Cleanup -GroupResults $groupResults -Plan $plan -Remaining $remaining }
+    if ($plan.Groups.Count) {
+        $removedProducts = @($removed | Where-Object { $_ -like 'MSI:*' } | ForEach-Object { $_.Substring(4) })
+        Invoke-Cleanup -GroupResults $groupResults -Plan $plan -Remaining $remaining -RemovedProducts $removedProducts
+    }
     if ($ShortcutRoots.Count) { Remove-DeadShortcuts -Roots @($ShortcutRoots) }
+    if ($ShortcutRoots.Count -and ($cleanupFilesUsed -or $plan.Portable.Count)) { Remove-OrphanedReferences -Roots @($ShortcutRoots) }
 
     exit (Complete-Run)
 }
 catch {
     Write-Line "Unexpected error: $($_.Exception.Message) ($($_.InvocationInfo.PositionMessage))" Error
-    Write-BmaLog -Type 4 -Text "$ToolName | ERROR | exit code 5 | $($_.Exception.Message)"
+    Write-StatusLog -Type 4 -Text "$ToolName | ERROR | exit code 5 | $($_.Exception.Message)"
     exit 5
 }
 

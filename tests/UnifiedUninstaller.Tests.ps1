@@ -131,9 +131,64 @@ Describe 'Get-UninstallCommand' {
     It 'runs the normal UninstallString without -Silent' {
         (Get-UninstallCommand -Entry (New-Entry @{ UninstallString = "`"$plain`" /x"; QuietUninstallString = 'q.exe' })).Arguments | Should -Be '/x'
     }
+    It 'adds UninstallArguments to the UninstallString and treats it as silent' {
+        $e = New-Entry @{ UninstallString = "`"$plain`" -remove"; QuietUninstallString = "`"$plain`" -q" }
+        $c = Get-UninstallCommand -Silent -Entry $e -ExtraArguments '/s /v"/qn"'
+        $c.Method | Should -Be 'UninstallString + UninstallArguments'
+        $c.Arguments | Should -Be '-remove /s /v"/qn"'
+    }
+    It 'adds UninstallArguments to the msiexec call of an MSI product' {
+        $e = New-Entry @{ UninstallString = "MsiExec.exe /X$Guid"; KeyName = $Guid; WindowsInstaller = $true }
+        $c = Get-UninstallCommand -Silent -Entry $e -ExtraArguments 'REBOOT=ReallySuppress'
+        $c.Arguments | Should -Be "/X$Guid /qn /norestart REBOOT=ReallySuppress"
+        $c.Method | Should -Be 'MSI + UninstallArguments'
+    }
     It 'wraps .cmd files in cmd.exe' {
         $c = Get-UninstallCommand -Entry (New-Entry @{ UninstallString = '"C:\App\remove.cmd" all' })
         $c.Arguments | Should -Be '/d /s /c ""C:\App\remove.cmd" all"'
+    }
+}
+
+Describe 'Windows Installer component cleanup' {
+    It 'turns key path <KeyPath> into <Expected>' -ForEach @(
+        @{ KeyPath = 'C:\Program Files\Contoso\App\app.exe'; Expected = 'Folder C:\Program Files\Contoso\App' }
+        @{ KeyPath = 'C:\Program Files\Contoso\App\'; Expected = 'Folder C:\Program Files\Contoso\App' }
+        @{ KeyPath = '22:\SOFTWARE\Contoso\App\Version'; Expected = 'Registry HKLM:\SOFTWARE\Contoso\App' }
+        @{ KeyPath = '02:\SOFTWARE\Contoso\App\Version'; Expected = 'Registry HKLM:\SOFTWARE\WOW6432Node\Contoso\App' }
+        @{ KeyPath = '01:\Software\Contoso\App\Value'; Expected = 'Registry HKU:\S-1-5-21-1-2-3-1001\Software\Contoso\App' }
+        @{ KeyPath = '22:\SOFTWARE\Contoso\Version'; Expected = '' }
+        @{ KeyPath = '00:\CLSID\{1}\InprocServer32\'; Expected = '' }
+        @{ KeyPath = 'C?\Program Files\Contoso\a.exe'; Expected = '' }
+        @{ KeyPath = 'C:\a.exe'; Expected = '' }
+        @{ KeyPath = ''; Expected = '' }
+    ) {
+        $r = ConvertFrom-MsiKeyPath $KeyPath 'S-1-5-21-1-2-3-1001' $true
+        "$(if ($r) { "$($r.Kind) $($r.Path)" })" | Should -Be $Expected
+    }
+    It 'cleans only folders and keys that no other product or permanent component uses' {
+        $a = '{11111111-1111-1111-1111-111111111111}'; $b = '{22222222-2222-2222-2222-222222222222}'
+        function C([string[]]$Paths) { , @($Paths | ForEach-Object { [pscustomobject]@{ Sid = 'S-1-5-18'; KeyPath = $_ } }) }
+        $map = @{
+            (ConvertTo-PackedGuid $a) = C 'C:\P\Contoso\App\a.exe', 'C:\P\Contoso\App\bin\b.dll', 'C:\P\Contoso\Shared\s.dll', 'C:\P\Contoso\Perm\p.dll', '22:\SOFTWARE\Contoso\App\V'
+            (ConvertTo-PackedGuid $b) = C 'C:\P\Contoso\Shared\t.dll'
+            '00000000000000000000000000000000' = C 'C:\P\Contoso\Perm\q.dll'
+        }
+        $r = @(Get-MsiLeftovers -Components $map -Products $a -RemovedProducts $a)
+        @($r | ForEach-Object { "$($_.Kind) $($_.Path)" }) | Should -Be @('Folder C:\P\Contoso\App', 'Registry HKLM:\SOFTWARE\Contoso\App')
+        $r = @(Get-MsiLeftovers -Components $map -Products $a -RemovedProducts $a, $b)
+        @($r | Where-Object Kind -eq Folder | ForEach-Object Path) | Should -Be @('C:\P\Contoso\App', 'C:\P\Contoso\Shared')
+    }
+}
+
+Describe 'Orphaned references' {
+    It 'takes the file of a command line' {
+        Get-CommandFile '"C:\App\a.exe" /min' | Should -Be 'C:\App\a.exe'
+        Get-CommandFile 'rundll32.exe C:\App\a.dll,Run' | Should -BeNullOrEmpty
+    }
+    It 'counts a missing file below a removed folder as orphaned' {
+        Test-OrphanedTarget 'C:\WuuGone\a.exe' @('C:\WuuGone') | Should -BeTrue
+        Test-OrphanedTarget 'C:\Other\a.exe' @('C:\WuuGone') | Should -BeFalse
+        Test-OrphanedTarget '' @('C:\WuuGone') | Should -BeFalse
     }
 }
 
@@ -231,6 +286,11 @@ Describe 'Get-ExitCode' {
     It 'returns 0 in preview mode' {
         Get-ExitCode -Results @(New-Result 'Software' 'Failed') -Preview $true | Should -Be 0
     }
+    It 'returns 3010 for a needed restart only on full success' {
+        Get-ExitCode -Results @(New-Result 'Software' 'OK') -Preview $false -Restart $true | Should -Be 3010
+        Get-ExitCode -Results @((New-Result 'Software' 'OK'), (New-Result 'Software' 'Failed')) -Preview $false -Restart $true | Should -Be 2
+        Get-ExitCode -Results @(New-Result 'Software' 'OK') -Preview $true -Restart $true | Should -Be 0
+    }
 }
 
 Describe 'Resolve-Plan' {
@@ -271,6 +331,17 @@ Describe 'Resolve-Plan' {
         (Resolve-Plan @{ InputFile = $file; TimeoutMinutes = 60 }).Groups.Count | Should -Be 0
         [IO.File]::WriteAllText($file, '{ "TimeoutMinutes": -5, "Appx": [ "Contoso.App" ] }')
         { Resolve-Plan @{ InputFile = $file; TimeoutMinutes = 60 } } | Should -Throw '*1-1440*'
+        Remove-Item -LiteralPath $file
+    }
+    It 'reads UninstallArguments and PassRestartCode from JSON' {
+        $file = Join-Path ([IO.Path]::GetTempPath()) ("wuu-" + [guid]::NewGuid() + '.json')
+        [IO.File]::WriteAllText($file, '{ "PassRestartCode": true, "Software": [ { "Name": "A*", "UninstallArguments": " /quiet " }, { "Name": "B*" } ] }')
+        $plan = Resolve-Plan @{ InputFile = $file; TimeoutMinutes = 60 }
+        $plan.PassRestartCode | Should -BeTrue
+        $plan.Groups[0].UninstallArguments | Should -Be '/quiet'
+        $plan.Groups[1].UninstallArguments | Should -Be ''
+        [IO.File]::WriteAllText($file, '{ "Software": [ { "Name": "A*", "UninstallArguments": [ "/a", "/b" ] } ] }')
+        { Resolve-Plan @{ InputFile = $file; TimeoutMinutes = 60 } } | Should -Throw '*one line of text*'
         Remove-Item -LiteralPath $file
     }
     It 'accepts the shipped example file' {
