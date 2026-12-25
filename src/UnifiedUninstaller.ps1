@@ -89,7 +89,7 @@
     Folder for the log files. Implies -Log.
 
 .PARAMETER Help
-    Show this help. Get-Help and -? show the same text.
+    Show this help. -h does the same, and so do -? and /? in the exe.
 
 .EXAMPLE
     UnifiedUninstaller.exe -SoftwareName "7-Zip*" -Silent -WhatIf

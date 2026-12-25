@@ -234,7 +234,7 @@ Every run also writes its result to the Windows *Application* event log, source 
 | `-InputFile` | JSON configuration instead of the parameters above. |
 | `-Log` / `-LogPath` | Write a log file (and verbose MSI logs), to the default or a given folder. |
 | `-WhatIf` / `-Confirm` | Preview everything / ask before each action. |
-| `-Help` | Show the help (`-?` and `Get-Help` work as well). |
+| `-Help` | Show the help with all parameters and examples. `-h` does the same, and so do `-?` and `/?` in the exe. |
 
 ## Exit codes
 
@@ -317,7 +317,7 @@ Install-Module ps2exe -RequiredVersion 1.0.18 -Scope CurrentUser
 Invoke-PS2EXE -inputFile src\UnifiedUninstaller.ps1 -outputFile UnifiedUninstaller.exe -iconFile assets\icon.ico -noConfigFile
 ```
 
-A local build lacks one change the workflow makes to PS2EXE: there, a wrong command line (unknown parameter, missing value) ends with exit code 3, while a plain PS2EXE build returns 0. Use the release `.exe` for deployments.
+A local build lacks two changes the workflow makes to PS2EXE: a wrong command line (unknown parameter, missing value) ends with exit code 3 instead of 0, and `-?` and `/?` show the full `-Help` text. Use the release `.exe` for deployments.
 
 To run the tests:
 
