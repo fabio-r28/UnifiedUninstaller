@@ -180,6 +180,18 @@ Describe 'Windows Installer component cleanup' {
     }
 }
 
+Describe 'Orphaned references' {
+    It 'takes the file of a command line' {
+        Get-CommandFile '"C:\App\a.exe" /min' | Should -Be 'C:\App\a.exe'
+        Get-CommandFile 'rundll32.exe C:\App\a.dll,Run' | Should -BeNullOrEmpty
+    }
+    It 'counts a missing file below a removed folder as orphaned' {
+        Test-OrphanedTarget 'C:\WuuGone\a.exe' @('C:\WuuGone') | Should -BeTrue
+        Test-OrphanedTarget 'C:\Other\a.exe' @('C:\WuuGone') | Should -BeFalse
+        Test-OrphanedTarget '' @('C:\WuuGone') | Should -BeFalse
+    }
+}
+
 Describe 'Test-SafeDeletePath' {
     BeforeAll {
         $protected = 'C:\Program Files', 'C:\Program Files (x86)', 'C:\ProgramData', 'C:\ProgramData\Microsoft', 'C:\Program Files\Common Files'

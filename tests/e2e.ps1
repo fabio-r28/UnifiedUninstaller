@@ -36,6 +36,18 @@ New-ArpEntry 'WuuE2E' @{ DisplayName = 'WuuE2E Test App'; Publisher = 'WuuE2E Co
 New-Item -Path 'HKLM:\SOFTWARE\WuuE2EVendor\App' -Force | New-ItemProperty -Name Setting -Value 1 | Out-Null
 New-Shortcut "$env:PUBLIC\Desktop\WuuE2E App.lnk" "$app\app.exe"
 New-Shortcut "$env:PUBLIC\Desktop\WuuE2E Other.lnk" "$env:windir\notepad.exe"
+# An uninstaller that leaves its entry behind, and references that only point into the install folder.
+Set-Content "$app\ghost.cmd" '@exit /b 0'
+New-ArpEntry 'WuuE2EGhost' @{ DisplayName = 'WuuE2E Test App Helper'; Publisher = 'WuuE2E Corp'; InstallLocation = $app
+    UninstallString = "`"$app\ghost.cmd`" /ui"; QuietUninstallString = "`"$app\ghost.cmd`"" }
+$runKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run'
+$appPaths = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\WuuE2E.exe'
+$null = New-ItemProperty $runKey -Name WuuE2E -Value "`"$app\app.exe`" /min" -Force
+$null = New-ItemProperty $runKey -Name WuuE2EKeep -Value "`"$root\Keep\keep.exe`"" -Force
+$null = New-Item $appPaths -Value "$app\app.exe" -Force
+$null = & sc.exe create WuuE2E binPath= "$app\app.exe" start= demand
+$null = Register-ScheduledTask -TaskName WuuE2E -Action (New-ScheduledTaskAction -Execute "$app\app.exe") -Force
+$null = New-NetFirewallRule -Name WuuE2E -DisplayName WuuE2E -Program "$app\app.exe" -Action Allow
 
 # 1. Preview changes nothing
 $r = Invoke-Exe '-SoftwareName "WuuE2E Test*","Nothing*" -Silent -CleanupFiles -WhatIf'
@@ -68,6 +80,13 @@ Assert (-not (Test-Path 'HKLM:\SOFTWARE\WuuE2EVendor')) 'registry key and empty 
 Assert (-not (Test-Path "$env:PUBLIC\Desktop\WuuE2E App.lnk")) 'dead shortcut deleted'
 Assert (Test-Path "$env:PUBLIC\Desktop\WuuE2E Other.lnk") 'unrelated shortcut kept'
 Assert ((Get-Content "$root\Logs\UnifiedUninstaller.log" -Raw) -match 'restart required') 'log file written'
+Assert (-not (Test-Path "$arp\WuuE2EGhost")) 'leftover uninstall entry removed'
+Assert (-not (Get-ItemProperty $runKey -Name WuuE2E -ErrorAction SilentlyContinue)) 'orphaned Run entry removed'
+Assert ([bool](Get-ItemProperty $runKey -Name WuuE2EKeep -ErrorAction SilentlyContinue)) 'unrelated Run entry kept'
+Assert (-not (Test-Path $appPaths)) 'orphaned App Paths entry removed'
+Assert (-not (Get-CimInstance Win32_Service -Filter "Name='WuuE2E'")) 'orphaned service removed'
+Assert (-not (Get-ScheduledTask -TaskName WuuE2E -ErrorAction SilentlyContinue)) 'orphaned scheduled task removed'
+Assert (-not (Get-NetFirewallRule -Name WuuE2E -ErrorAction SilentlyContinue)) 'orphaned firewall rule removed'
 $event = Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'UnifiedUninstaller' } -MaxEvents 1 -ErrorAction SilentlyContinue
 Assert ($event -and $event.Message -match 'WuuE2E Test App') 'event log entry written'
 
@@ -126,5 +145,6 @@ $r = Invoke-Exe '-SoftwareName "NoSuchApp*" -PassRestartCode -WhatIf'
 Assert ($r.Code -eq 0) '-PassRestartCode accepted on the command line'
 
 Remove-Item $root, "$env:PUBLIC\Desktop\WuuE2E Other.lnk", 'HKLM:\SOFTWARE\WuuE2EMsiVendor' -Recurse -Force -ErrorAction SilentlyContinue
+Remove-ItemProperty $runKey -Name WuuE2E, WuuE2EKeep -ErrorAction SilentlyContinue
 if ($failures) { throw "$failures end-to-end check(s) failed." }
 Write-Host 'All end-to-end checks passed.' -ForegroundColor Green

@@ -138,6 +138,7 @@ UnifiedUninstaller.exe -SoftwareName "Contoso Designer*" -Silent -StopProcesses 
 - `-CleanupFilesPath` deletes the files and folders you list, recursively and with wildcards. A parent folder left empty is removed as well.
 - `-CleanupRegistryPath` deletes the registry keys you list. `HKU:\*\…` covers every user profile that is loaded. Use it instead of `HKCU:` when you run as SYSTEM, because SYSTEM's own HKCU is not the user's.
 - Shortcuts on desktops, in the Start menu and on the taskbar that now point to a missing file inside a removed folder are deleted automatically.
+- With `-CleanupFiles`, other entries that would start such a missing file are removed as well: Run and RunOnce entries, App Paths, services, scheduled tasks, local firewall rules and uninstall entries the uninstaller left behind.
 
 Preview the cleanup with `-WhatIf` too.
 
@@ -227,7 +228,7 @@ Every run also writes its result to the Windows *Application* event log, source 
 | `-AppxPackageName` | AppX/MSIX name pattern(s); removed for all users and deprovisioned. |
 | `-PortablePath` | Folders of portable apps to delete (wildcards allowed). |
 | `-PassRestartCode` | Exit with 3010 instead of 0 when an uninstaller needs a restart. |
-| `-CleanupFiles` | After success: delete the InstallLocation and MSI component leftovers of removed software. |
+| `-CleanupFiles` | After success: delete the InstallLocation and MSI component leftovers of removed software, then entries that point to the deleted files. |
 | `-CleanupFilesPath` | After success: delete these files/folders. |
 | `-CleanupRegistryPath` | After success: delete these keys (`HKLM:\`, `HKCU:\`, `HKU:\`). |
 | `-InputFile` | JSON configuration instead of the parameters above. |
@@ -277,6 +278,7 @@ MSI exit codes 1605 and 1614 (product unknown) count as success only if the unin
 - Processes are only stopped in folders that pass the same checks, never in all of `Program Files`.
 - Stray values on the command line raise an error instead of silently becoming another parameter.
 - MSI component folders that fail one of these checks are kept and logged without an error, because they were found automatically.
+- Run entries, App Paths, services, scheduled tasks, firewall rules and uninstall entries are only removed when the file they start was inside a removed folder and is gone. A scheduled task with several programs is only removed when all of them are gone. Firewall rules from Group Policy are not touched.
 
 <details>
 <summary>Known folders</summary>

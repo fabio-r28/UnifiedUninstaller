@@ -70,7 +70,8 @@
 .PARAMETER CleanupFiles
     After a successful uninstall, delete the InstallLocation folders of the removed software.
     For Windows Installer products also their component folders and registry keys that no other
-    product uses.
+    product uses. Then remove orphaned references into the deleted folders: Run entries,
+    App Paths, services, scheduled tasks, firewall rules and leftover uninstall entries.
 
 .PARAMETER CleanupFilesPath
     After a successful uninstall, delete these files or folders (recursively, wildcards allowed).
@@ -1113,6 +1114,7 @@ function Remove-DeadShortcuts {
     }
     try { $shell = New-Object -ComObject WScript.Shell } catch { Write-Line "Shortcut cleanup skipped: $($_.Exception.Message)" Warn; return }
 
+    $shown = $false
     foreach ($link in @(Get-ChildItem -Path $folders -Filter *.lnk -Recurse -File -Force -ErrorAction SilentlyContinue)) {
         try { $target = $shell.CreateShortcut($link.FullName).TargetPath } catch { continue }
         # Empty target = advertised MSI shortcut, which Windows Installer removes itself.
@@ -1120,13 +1122,145 @@ function Remove-DeadShortcuts {
         if (-not (Test-ShouldProcess -Target $link.FullName -Action 'Delete shortcut' -Type Cleanup -Name $link.FullName)) { continue }
         try {
             Remove-Item -LiteralPath $link.FullName -Force -Confirm:$false -ErrorAction Stop
-            Write-Line "  Deleted shortcut: $($link.FullName)"
+            if (-not $shown) { Write-Line 'Shortcuts'; $shown = $true }
+            Write-Line "  Deleted: $($link.FullName)"
             Add-Result -Type Cleanup -Name $link.FullName -Status OK -Message 'Shortcut deleted'
             $dir = $link.DirectoryName
             try { if ($dir -match '\\Start Menu\\Programs\\.+' -and -not @(Get-ChildItem -LiteralPath $dir -Force).Count) { [IO.Directory]::Delete($dir, $false) } } catch { }
         }
         catch { Add-Result -Type Cleanup -Name $link.FullName -Status Failed -Message $_.Exception.Message }
     }
+    if ($shown) { Write-Line '' }
+}
+
+#endregion
+
+#region Orphaned references
+
+function Get-CommandFile {
+    # The absolute file of a command line, or $null.
+    param([string]$CommandLine)
+    if (-not $CommandLine) { return $null }
+    try { $file = (Split-CommandLine $CommandLine).File } catch { return $null }
+    if ($file -match '^[A-Za-z]:\\') { return $file }
+    return $null
+}
+
+function Test-OrphanedTarget {
+    # True if the file was inside a removed folder and is gone now.
+    param([string]$File, [string[]]$Roots)
+    return [bool]($File -and (Test-PathBelow $File $Roots) -and -not (Test-Path -LiteralPath $File))
+}
+
+function Remove-OrphanedItem {
+    param([string]$Kind, [string]$Name, [string]$Target, [scriptblock]$Remove)
+    if (-not $script:OrphanHeader) { Write-Line 'Orphaned references'; $script:OrphanHeader = $true }
+    if (-not (Test-ShouldProcess -Target $Name -Action "Remove orphaned $Kind (target $Target is gone)" -Type Cleanup -Name $Name)) { return }
+    try {
+        & $Remove
+        Write-Line "  Removed: $Name"
+        Add-Result -Type Cleanup -Name $Name -Status OK -Message "Orphaned $Kind removed"
+    }
+    catch {
+        Write-Line "  Cannot remove: $Name - $($_.Exception.Message)" Fail
+        Add-Result -Type Cleanup -Name $Name -Status Failed -Message $_.Exception.Message
+    }
+}
+
+function Remove-OrphanedReferences {
+    # Removes entries that start a file which was inside a removed folder and is gone now:
+    # Run/RunOnce values, App Paths, uninstall entries, services, scheduled tasks and firewall rules.
+    # Each scope is checked and cleaned before the next, so keys shared by both registry views are seen once.
+    param([string[]]$Roots)
+    $validRoots = @($Roots | Where-Object { $_ -and -not (Get-SafeDeleteError $_) })
+    if (-not $validRoots.Count) { return }
+    $script:OrphanHeader = $false
+
+    $scopes = [System.Collections.Generic.List[object]]::new()
+    $views = if ([Environment]::Is64BitOperatingSystem) { 'Registry64', 'Registry32' } else { , 'Default' }
+    foreach ($view in $views) {
+        $label = if ($view -eq 'Registry32') { 'HKLM\SOFTWARE\WOW6432Node' } else { 'HKLM\SOFTWARE' }
+        $scopes.Add(@([Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', $view), 'SOFTWARE', $label))
+    }
+    try {
+        $users = [Microsoft.Win32.RegistryKey]::OpenBaseKey('Users', 'Default')
+        foreach ($sid in $users.GetSubKeyNames() -match '^S-1-5-21-[\d-]+$') { $scopes.Add(@($users, "$sid\Software", "HKU\$sid\Software")) }
+    }
+    catch { Write-Line "Cannot read HKEY_USERS: $($_.Exception.Message)" Warn }
+
+    $cv = 'Microsoft\Windows\CurrentVersion'
+    foreach ($s in $scopes) {
+        $base, $prefix, $label = $s
+        try {
+            foreach ($run in 'Run', 'RunOnce') {
+                $key = $base.OpenSubKey("$prefix\$cv\$run", $true)
+                if (-not $key) { continue }
+                foreach ($value in $key.GetValueNames()) {
+                    $file = Get-CommandFile "$($key.GetValue($value))"
+                    if (-not (Test-OrphanedTarget $file $validRoots)) { continue }
+                    Remove-OrphanedItem -Kind "$run entry" -Name "$label\$cv\$run\$value" -Target $file -Remove {
+                        $key.DeleteValue($value)
+                        foreach ($approved in 'Run', 'Run32') {
+                            $k = $base.OpenSubKey("$prefix\$cv\Explorer\StartupApproved\$approved", $true)
+                            if ($k) { $k.DeleteValue($value, $false); $k.Dispose() }
+                        }
+                    }.GetNewClosure()
+                }
+                $key.Dispose()
+            }
+            foreach ($list in 'App Paths', 'Uninstall') {
+                $key = $base.OpenSubKey("$prefix\$cv\$list", $true)
+                if (-not $key) { continue }
+                foreach ($name in $key.GetSubKeyNames()) {
+                    $sub = $key.OpenSubKey($name)
+                    if (-not $sub) { continue }
+                    $file = if ($list -eq 'App Paths') { [Environment]::ExpandEnvironmentVariables("$($sub.GetValue(''))".Trim().Trim('"')) }
+                    else { Get-CommandFile $(if ("$($sub.GetValue('UninstallString'))") { "$($sub.GetValue('UninstallString'))" } else { "$($sub.GetValue('QuietUninstallString'))" }) }
+                    $sub.Dispose()
+                    if (-not (Test-OrphanedTarget $file $validRoots)) { continue }
+                    $kind = if ($list -eq 'App Paths') { 'App Paths entry' } else { 'uninstall entry' }
+                    Remove-OrphanedItem -Kind $kind -Name "$label\$cv\$list\$name" -Target $file -Remove { $key.DeleteSubKeyTree($name) }.GetNewClosure()
+                }
+                $key.Dispose()
+            }
+        }
+        catch { Write-Line "Cannot check $label for orphaned entries: $($_.Exception.Message)" Warn }
+    }
+
+    foreach ($service in @(Get-CimInstance Win32_Service -Property Name, PathName -ErrorAction SilentlyContinue)) {
+        $file = Get-CommandFile $service.PathName
+        if (-not (Test-OrphanedTarget $file $validRoots)) { continue }
+        $serviceName = $service.Name
+        Remove-OrphanedItem -Kind 'service' -Name "Service $serviceName" -Target $file -Remove {
+            $out = & sc.exe delete $serviceName 2>&1
+            if ($LASTEXITCODE -ne 0) { throw "sc.exe delete returned $LASTEXITCODE`: $out" }
+        }.GetNewClosure()
+    }
+
+    try { $tasks = @(Get-ScheduledTask -ErrorAction Stop) } catch { $tasks = @() }
+    foreach ($task in $tasks) {
+        $files = @($task.Actions | Where-Object { $_.Execute } | ForEach-Object { [Environment]::ExpandEnvironmentVariables($_.Execute.Trim().Trim('"')) })
+        # Only when every program the task starts is gone.
+        if (-not $files.Count -or @($files | Where-Object { -not (Test-OrphanedTarget $_ $validRoots) }).Count) { continue }
+        $taskName = $task.TaskName; $taskPath = $task.TaskPath
+        Remove-OrphanedItem -Kind 'scheduled task' -Name "Scheduled task $taskPath$taskName" -Target $files[0] -Remove {
+            Unregister-ScheduledTask -TaskName $taskName -TaskPath $taskPath -Confirm:$false -ErrorAction Stop
+        }.GetNewClosure()
+    }
+
+    # Local firewall rules only; rules from Group Policy are stored elsewhere and stay.
+    $rules = 'Registry::HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules'
+    $ruleKey = Get-Item -LiteralPath $rules -ErrorAction SilentlyContinue
+    foreach ($id in @(if ($ruleKey) { $ruleKey.GetValueNames() })) {
+        if ("$($ruleKey.GetValue($id))" -notmatch '\|App=(?<app>[^|]+)\|') { continue }
+        $file = [Environment]::ExpandEnvironmentVariables($Matches.app)
+        if (-not (Test-OrphanedTarget $file $validRoots)) { continue }
+        $ruleId = $id
+        Remove-OrphanedItem -Kind 'firewall rule' -Name "Firewall rule $ruleId" -Target $file -Remove {
+            Remove-NetFirewallRule -Name $ruleId -ErrorAction Stop
+        }.GetNewClosure()
+    }
+    if ($script:OrphanHeader) { Write-Line '' }
 }
 
 #endregion
@@ -1432,6 +1566,7 @@ try {
         Invoke-Cleanup -GroupResults $groupResults -Plan $plan -Remaining $remaining -RemovedProducts $removedProducts
     }
     if ($ShortcutRoots.Count) { Remove-DeadShortcuts -Roots @($ShortcutRoots) }
+    if ($ShortcutRoots.Count -and ($cleanupFilesUsed -or $plan.Portable.Count)) { Remove-OrphanedReferences -Roots @($ShortcutRoots) }
 
     exit (Complete-Run)
 }
