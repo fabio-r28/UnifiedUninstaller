@@ -9,7 +9,7 @@ Silently uninstall Windows software (MSI and EXE), AppX/MSIX packages and portab
 </p>
 
 <p align="center">
-<a href="https://github.com/fabio-r28/UnifiedUninstaller/actions/workflows/build.yml"><img src="https://github.com/fabio-r28/UnifiedUninstaller/actions/workflows/build.yml/badge.svg?branch=main" alt="build"></a>
+<a href="https://github.com/fabio-r28/UnifiedUninstaller/actions/workflows/build.yml"><img src="https://github.com/fabio-r28/UnifiedUninstaller/actions/workflows/build.yml/badge.svg?event=release" alt="build"></a>
 <a href="https://github.com/fabio-r28/UnifiedUninstaller/releases/latest"><img src="https://img.shields.io/github/v/release/fabio-r28/UnifiedUninstaller" alt="release"></a>
 <a href="LICENSE"><img src="https://img.shields.io/github/license/fabio-r28/UnifiedUninstaller" alt="license"></a>
 <img src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4" alt="Windows 10 | 11">
@@ -29,9 +29,11 @@ One `.exe` (or the `.ps1`) runs on every Windows 10 and 11 PC. It needs nothing 
 | Area | Details |
 |---|---|
 | Sources | The 64-bit and 32-bit uninstall keys in HKLM, the uninstall keys of every loaded user profile, AppX packages of all users including their provisioned copies, and folders of portable apps. |
-| Silent methods | `QuietUninstallString`, MSI, Inno Setup, NSIS and Autodesk ODIS. Software without a known silent method is reported and not started. |
-| Cleanup | Protected folders and registry keys are refused, junctions are not followed, and folders of software that stays installed are kept. `-WhatIf` shows every step first. |
-| Deployment | Exit codes 0-5, a log file with verbose MSI logs, and an entry in the baramundi server log when the baramundi agent is installed. |
+| Silent methods | `QuietUninstallString`, MSI, Inno Setup, NSIS and Autodesk ODIS. Software without a known silent method is reported and not started, unless a JSON file names its switches. |
+| Cleanup | Install folders, the folders and registry keys of MSI components, and entries that would start a deleted file (Run, services, scheduled tasks, firewall rules and more). Protected folders and keys are refused, junctions are not followed, and folders of software that stays installed are kept. `-WhatIf` shows every step first. |
+| Deployment | Exit codes 0-5 (3010 on request), a log file with verbose MSI logs, an entry in the Windows event log, and one in the baramundi server log when the baramundi agent is installed. |
+
+<p align="center"><img src="assets/console.png" width="760" alt="UnifiedUninstaller in a command prompt: uninstall, cleanup of folders, shortcuts and orphaned references, then the summary"></p>
 
 ## Quick start
 
@@ -206,7 +208,7 @@ Cleanup in the file belongs to each software entry, so one failed product doesn'
 
 | Tool | How to run it |
 |---|---|
-| **baramundi** | An *Execute* step running `UnifiedUninstaller.exe -SoftwareName "…" -Silent -Log` as the local system account. If the baramundi agent is installed, the result is also written to the baramundi server log, with or without `-Log` (type 1 = success, 2 = warning or restart needed, 4 = error), with the failed software, exit codes and reasons. A failure to write that entry never changes the exit code. |
+| **baramundi** | The uninstallation of an application ([see below](#baramundi-one-path-for-all-applications)) or an *Execute* step, running `UnifiedUninstaller.exe -SoftwareName "…" -Silent -Log` as the local system account. If the baramundi agent is installed, the result is also written to the baramundi server log, with or without `-Log` (type 1 = success, 2 = warning or restart needed, 4 = error), with the failed software, exit codes and reasons. A failure to write that entry never changes the exit code. |
 | **Intune** (Win32 app) | Uninstall command: `UnifiedUninstaller.exe -SoftwareName "…" -Silent -PassRestartCode`. Code 0 means success, and Intune handles 3010 as a soft reboot. Intune treats any code you don't list (1-5) as a failure. |
 | **ConfigMgr / MECM** | Program or application uninstall command line as above, running with administrative rights. ConfigMgr also handles 3010 as a soft reboot. |
 | **GPO / scheduled task** | Run as SYSTEM, with `-Log`. |
@@ -214,6 +216,23 @@ Cleanup in the file belongs to each software entry, so one failed product doesn'
 The script restarts itself in 64-bit PowerShell when a 32-bit agent starts it. The `.exe` always runs as 64-bit on 64-bit Windows.
 
 Every run also writes its result to the Windows *Application* event log, source `UnifiedUninstaller`: event ID 1000 for success, 1001 for a warning or a needed restart, 1002 for an error. Registering the source needs administrator rights once. Without them the entry is skipped.
+
+#### baramundi: one path for all applications
+
+Keep the `.exe` once on the DIP and point the uninstallation of every application at it through a variable. A new version then means one change.
+
+1. Copy `UnifiedUninstaller.exe` to the DIP, for example to `{DIP}\Tools\UnifiedUninstaller\UnifiedUninstaller.exe`.
+2. Under *Variables*, create a software variable in the category `Deployment` named `UnifiedUninstallerPath`, of type string, with that path as its value.
+3. In each application, fill in the uninstallation:
+
+| Field | Value |
+|---|---|
+| Command | `{Software.Deployment.UnifiedUninstallerPath}` |
+| Parameters | `-SoftwareName "{Software.Name}*" -SoftwarePublisher "{Software.Vendor}" -Silent -CleanupFiles` |
+| Options | Invisible |
+| Accepted exit codes | `0`, and `3010` if you add `-PassRestartCode` |
+
+`{Software.Name}` and `{Software.Vendor}` are the name and vendor of the application in baramundi. They only work if they match the name and publisher in *Settings > Apps*. Before the first rollout, run the same command with `-WhatIf` in a command prompt on a test client to see what it would remove.
 
 ## Parameters
 

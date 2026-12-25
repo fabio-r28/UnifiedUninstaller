@@ -135,7 +135,7 @@ jobs:
           $notes = @"
           Download ``UnifiedUninstaller.exe``, or ``UnifiedUninstaller.ps1`` to run it with Windows PowerShell 5.1. Neither needs an installation.
 
-          Quick start: ``UnifiedUninstaller.exe -SoftwareName "7-Zip*" -Silent -WhatIf``. The [README](https://github.com/$env:GITHUB_REPOSITORY#readme) has the tutorials.
+          Quick start: ``UnifiedUninstaller.exe -SoftwareName "Contoso App*" -Silent -WhatIf``. The [README](https://github.com/$env:GITHUB_REPOSITORY#readme) has the tutorials.
 
           Check the download against ``SHA256SUMS.txt``, or with ``gh attestation verify UnifiedUninstaller.exe -R $env:GITHUB_REPOSITORY``.
           "@
