@@ -69,6 +69,8 @@
 
 .PARAMETER CleanupFiles
     After a successful uninstall, delete the InstallLocation folders of the removed software.
+    For Windows Installer products also their component folders and registry keys that no other
+    product uses.
 
 .PARAMETER CleanupFilesPath
     After a successful uninstall, delete these files or folders (recursively, wildcards allowed).
@@ -155,6 +157,7 @@ $LogDir = $null
 $BmaCmd = $null
 $RebootRequired = $false
 $PassRestart = $false
+$MsiComponents = @{}
 $ShortcutRoots = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 
 #region Output and results
@@ -521,6 +524,87 @@ function Test-MsiProductRegistered {
     return Test-Path -LiteralPath "Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Classes\Installer\Products\$(ConvertTo-PackedGuid $ProductCode)"
 }
 
+function Get-MsiComponentPaths {
+    # Key paths of all Windows Installer components, by packed product code. Windows Installer keeps
+    # them in UserData\<SID>\Components\<component>, one value per product that uses the component.
+    $map = @{}
+    $view = if ([Environment]::Is64BitOperatingSystem) { 'Registry64' } else { 'Default' }
+    try {
+        $userData = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', $view).OpenSubKey('SOFTWARE\Microsoft\Windows\CurrentVersion\Installer\UserData')
+        if (-not $userData) { return $map }
+        foreach ($sid in $userData.GetSubKeyNames()) {
+            $components = $userData.OpenSubKey("$sid\Components")
+            if (-not $components) { continue }
+            foreach ($name in $components.GetSubKeyNames()) {
+                $key = $components.OpenSubKey($name)
+                if (-not $key) { continue }
+                foreach ($product in $key.GetValueNames()) {
+                    if (-not $map.ContainsKey($product)) { $map[$product] = [System.Collections.Generic.List[object]]::new() }
+                    $map[$product].Add([pscustomobject]@{ Sid = $sid; KeyPath = "$($key.GetValue($product))" })
+                }
+                $key.Dispose()
+            }
+            $components.Dispose()
+        }
+        $userData.Dispose()
+    }
+    catch { Write-Line "Cannot read the Windows Installer component list: $($_.Exception.Message)" Warn }
+    return $map
+}
+
+function ConvertFrom-MsiKeyPath {
+    # A component key path as the folder of a file, or as the registry key that holds a value.
+    # Registry key paths look like 22:\SOFTWARE\Vendor\Product\Value (02/22 = HKLM 32/64-bit, 01/21 = HKCU).
+    param([string]$KeyPath, [string]$Sid, [bool]$Is64BitOs = [Environment]::Is64BitOperatingSystem)
+    if ($KeyPath -match '^[A-Za-z]:\\') {
+        $folder = $KeyPath.Substring(0, $KeyPath.LastIndexOf('\'))
+        if ($folder -match '^[A-Za-z]:\\.') { return [pscustomobject]@{ Kind = 'Folder'; Path = $folder } }
+        return $null
+    }
+    if ($KeyPath -notmatch '^(?<root>[02][0-3]):\\?(?<key>.+)\\[^\\]*$') { return $null }
+    $code = [int]$Matches.root; $root = $code % 20; $key = $Matches.key
+    if ($key -notmatch '(?i)^SOFTWARE\\(?!WOW6432Node\\)[^\\]+\\[^\\]+') { return $null } # SOFTWARE\Vendor\Product at least
+    if ($root -eq 2) {
+        if ($Is64BitOs -and $code -lt 20) { $key = $key -replace '(?i)^SOFTWARE\\', 'SOFTWARE\WOW6432Node\' }
+        return [pscustomobject]@{ Kind = 'Registry'; Path = "HKLM:\$key" }
+    }
+    if ($root -eq 1 -and $Sid -match '^S-1-5-21-[\d-]+$') { return [pscustomobject]@{ Kind = 'Registry'; Path = "HKU:\$Sid\$key" } }
+    return $null
+}
+
+function Get-MsiLeftovers {
+    # Folders and registry keys of removed MSI products that no other product and no permanent
+    # component uses. Returns the top-most ones only.
+    param([hashtable]$Components, [string[]]$Products, [string[]]$RemovedProducts)
+    $packed = @($Products | Where-Object { $_ } | ForEach-Object { ConvertTo-PackedGuid $_ })
+    if (-not $packed.Count) { return @() }
+    $removed = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($p in $RemovedProducts) { if ($p) { [void]$removed.Add((ConvertTo-PackedGuid $p)) } }
+    $own = @(foreach ($p in $packed) { foreach ($c in @($Components[$p])) { if ($c) { ConvertFrom-MsiKeyPath $c.KeyPath $c.Sid } } })
+    if (-not $own.Count) { return @() }
+
+    # Other products' key paths: a cheap text filter first (there can be 100,000 of them), exact checks later.
+    $needles = @($own | ForEach-Object { if ($_.Kind -eq 'Folder') { $_.Path } else { $_.Path -replace '(?i)^.*?\\SOFTWARE\\(WOW6432Node\\)?', '' } } | Sort-Object -Unique)
+    $near = '(?i)(?:' + (($needles | ForEach-Object { [regex]::Escape($_) }) -join '|') + ')(?:\\|$)'
+    $others = @(foreach ($p in $Components.Keys) {
+            if ($removed.Contains($p)) { continue }
+            foreach ($c in $Components[$p]) { if ($c.KeyPath -match $near) { ConvertFrom-MsiKeyPath $c.KeyPath $c.Sid } }
+        })
+
+    foreach ($kind in 'Folder', 'Registry') {
+        $candidates = @($own | Where-Object Kind -eq $kind | ForEach-Object Path | Sort-Object { $_.Length }, { $_ } -Unique)
+        if (-not $candidates.Count) { continue }
+        $used = @($others | Where-Object Kind -eq $kind | ForEach-Object Path)
+        $selected = [System.Collections.Generic.List[string]]::new()
+        foreach ($c in $candidates) {
+            if (Test-PathBelow $c $selected) { continue }
+            if (@($used | Where-Object { Test-PathBelow $_ @($c) }).Count) { continue } # still used by another product
+            $selected.Add($c)
+            [pscustomobject]@{ Kind = $kind; Path = $c }
+        }
+    }
+}
+
 #endregion
 
 #region Uninstall commands
@@ -865,7 +949,8 @@ function Get-UsedFolders {
 
 function Remove-Folder {
     # Deletes one resolved path with every safety check. Returns $true when it is gone.
-    param([string]$Path, [string]$Type, [string[]]$UsedFolders, [switch]$StopProcesses, [switch]$RemoveEmptyParent)
+    # SkipUnsafe: for folders found automatically, a refused folder is kept without an error.
+    param([string]$Path, [string]$Type, [string[]]$UsedFolders, [switch]$StopProcesses, [switch]$RemoveEmptyParent, [switch]$SkipUnsafe)
 
     $reason = $null
     try { $Path = Get-RealPath $Path } catch { $reason = $_.Exception.Message }
@@ -877,6 +962,7 @@ function Remove-Folder {
         $user = @($UsedFolders | Where-Object { $_ -ieq $Path -or $_.StartsWith("$Path\", [StringComparison]::OrdinalIgnoreCase) }) | Select-Object -First 1
         if ($user) { $reason = "still used by installed software ($user)" }
     }
+    if ($reason -and $SkipUnsafe) { Write-Line "  Kept: $Path - $reason"; return $false }
     if ($reason) {
         Write-Line "  Not deleted: $Path - $reason" Warn
         Add-Result -Type $Type -Name $Path -Status Failed -Message "Not deleted: $reason"
@@ -908,13 +994,13 @@ function Remove-Folder {
 }
 
 function Invoke-FileCleanup {
-    param([string[]]$Patterns, [string[]]$UsedFolders, [string]$Type = 'Cleanup', [switch]$StopProcesses)
+    param([string[]]$Patterns, [string[]]$UsedFolders, [string]$Type = 'Cleanup', [switch]$StopProcesses, [switch]$SkipUnsafe)
     foreach ($pattern in @($Patterns | Where-Object { $_ } | Sort-Object -Unique)) {
         try { $targets = @(Resolve-PathPattern $pattern) }
         catch { Add-Result -Type $Type -Name $pattern -Status Failed -Message $_.Exception.Message; continue }
         if (-not $targets.Count) { Write-Line "  Not present: $pattern"; continue }
         foreach ($target in $targets) {
-            [void](Remove-Folder -Path $target -Type $Type -UsedFolders $UsedFolders -StopProcesses:$StopProcesses -RemoveEmptyParent)
+            [void](Remove-Folder -Path $target -Type $Type -UsedFolders $UsedFolders -StopProcesses:$StopProcesses -RemoveEmptyParent -SkipUnsafe:$SkipUnsafe)
         }
     }
 }
@@ -1081,6 +1167,7 @@ function Invoke-SoftwareGroup {
 
     $planned = $false; $succeeded = $false; $failed = $false
     $locations = [System.Collections.Generic.List[string]]::new()
+    $products = [System.Collections.Generic.List[string]]::new() # MSI product codes for the component cleanup
 
     foreach ($entry in $matched) {
         $name = "$($entry.DisplayName) $($entry.DisplayVersion)".Trim()
@@ -1094,6 +1181,7 @@ function Invoke-SoftwareGroup {
             Write-Line "  $name - already removed"
             [void]$Removed.Add($id)
             if ($entry.InstallLocation) { $locations.Add($entry.InstallLocation) }
+            if ($id -like 'MSI:*') { $products.Add($id.Substring(4)) }
             continue
         }
 
@@ -1108,7 +1196,11 @@ function Invoke-SoftwareGroup {
         $planned = $true
         if ($Plan.StopProcesses -and $entry.InstallLocation) { Stop-ProcessesInFolder $entry.InstallLocation }
         if (-not (Test-ShouldProcess -Target $name -Action "Uninstall ($($command.Method)): $($command.Display)" -Type Software -Name $name)) {
-            if ($WhatIfPreference) { [void]$Removed.Add($id); if ($entry.InstallLocation) { $locations.Add($entry.InstallLocation) } }
+            if ($WhatIfPreference) {
+                [void]$Removed.Add($id)
+                if ($entry.InstallLocation) { $locations.Add($entry.InstallLocation) }
+                if ($id -like 'MSI:*') { $products.Add($id.Substring(4)) }
+            }
             continue
         }
 
@@ -1127,6 +1219,7 @@ function Invoke-SoftwareGroup {
             $succeeded = $true
             [void]$Removed.Add($id)
             if ($entry.InstallLocation) { $locations.Add($entry.InstallLocation) }
+            if ($id -like 'MSI:*') { $products.Add($id.Substring(4)) }
             foreach ($root in (Get-UsedFolders @($entry))) { [void]$script:ShortcutRoots.Add($root) }
         }
         else {
@@ -1139,34 +1232,55 @@ function Invoke-SoftwareGroup {
     }
     Write-Line ''
     $eligible = $(if ($WhatIfPreference) { $planned } else { $succeeded }) -and -not $failed
-    return [pscustomobject]@{ Group = $Group; Eligible = $eligible; Locations = @($locations) }
+    return [pscustomobject]@{ Group = $Group; Eligible = $eligible; Locations = @($locations); Products = @($products) }
+}
+
+function Get-MsiCleanupTargets {
+    # Leftover component folders and registry keys of these MSI products that exist and may be cleaned.
+    param([string[]]$Products, [string[]]$RemovedProducts)
+    if (-not @($Products).Count -or -not $script:MsiComponents.Count) { return [pscustomobject]@{ Files = @(); Registry = @() } }
+    $leftovers = @(Get-MsiLeftovers -Components $script:MsiComponents -Products $Products -RemovedProducts $RemovedProducts)
+    $files = @($leftovers | Where-Object Kind -eq 'Folder' | ForEach-Object Path | Where-Object { Test-Path -LiteralPath $_ -PathType Container })
+    $keys = @($leftovers | Where-Object Kind -eq 'Registry' | ForEach-Object Path | Where-Object {
+            -not [Management.Automation.WildcardPattern]::ContainsWildcardCharacters($_) -and -not (Test-CleanupPattern $_ -Registry) -and
+            (Test-Path -LiteralPath (ConvertTo-RegistryProviderPath $_))
+        })
+    return [pscustomobject]@{ Files = $files; Registry = $keys }
 }
 
 function Invoke-Cleanup {
-    param([object[]]$GroupResults, $Plan, [object[]]$Remaining)
+    param([object[]]$GroupResults, $Plan, [object[]]$Remaining, [string[]]$RemovedProducts)
 
     $used = @(Get-UsedFolders $Remaining | Sort-Object -Unique)
     $jobs = @(foreach ($r in $GroupResults) {
             $g = $r.Group
+            $msi = if ($g.CleanupFiles) { Get-MsiCleanupTargets $r.Products $RemovedProducts }
             [pscustomobject]@{ Label = "'$($g.Name)'"; Eligible = $r.Eligible; Registry = $g.CleanupRegistryPath
-                Files = @($g.CleanupFilesPath) + @(if ($g.CleanupFiles) { $r.Locations | Where-Object { Test-Path -LiteralPath $_ } }) }
+                Files = @($g.CleanupFilesPath) + @(if ($g.CleanupFiles) { $r.Locations | Where-Object { Test-Path -LiteralPath $_ } })
+                MsiFiles = @($msi.Files); MsiRegistry = @($msi.Registry) }
         })
     if ($Plan.CleanupFiles -or $Plan.CleanupFilesPath.Count -or $Plan.CleanupRegistryPath.Count) {
+        $msi = if ($Plan.CleanupFiles) { Get-MsiCleanupTargets @($GroupResults | ForEach-Object { $_.Products }) $RemovedProducts }
         $jobs += [pscustomobject]@{
             Label = 'all software'; Eligible = $GroupResults.Count -and -not @($GroupResults | Where-Object { -not $_.Eligible }).Count
             Registry = $Plan.CleanupRegistryPath
             Files = @($Plan.CleanupFilesPath) + @(if ($Plan.CleanupFiles) { $GroupResults | ForEach-Object { $_.Locations } | Where-Object { Test-Path -LiteralPath $_ } })
+            MsiFiles = @($msi.Files); MsiRegistry = @($msi.Registry)
         }
     }
 
     foreach ($job in $jobs) {
         $files = @($job.Files | Where-Object { $_ })
         $keys = @($job.Registry | Where-Object { $_ })
-        if (-not ($files.Count -or $keys.Count)) { continue }
+        $msiFiles = @($job.MsiFiles | Where-Object { $_ -and $files -notcontains $_ })
+        $msiKeys = @($job.MsiRegistry | Where-Object { $_ })
+        if (-not ($files.Count -or $keys.Count -or $msiFiles.Count -or $msiKeys.Count)) { continue }
         if (-not $job.Eligible) { Write-Line "Cleanup for $($job.Label) skipped: the uninstall did not fully succeed." Warn; continue }
         Write-Line "Cleanup for $($job.Label)"
         Invoke-FileCleanup -Patterns $files -UsedFolders $used -StopProcesses:$Plan.StopProcesses
-        Invoke-RegistryCleanup -Paths $keys
+        if ($msiFiles.Count -or $msiKeys.Count) { Write-Line '  Windows Installer components:' }
+        Invoke-FileCleanup -Patterns $msiFiles -UsedFolders $used -StopProcesses:$Plan.StopProcesses -SkipUnsafe
+        Invoke-RegistryCleanup -Paths (@($keys) + @($msiKeys))
         Write-Line ''
     }
 }
@@ -1282,12 +1396,23 @@ try {
     $cli.TimeoutMinutes = $TimeoutMinutes; $cli.CleanupFiles = $CleanupFiles; $cli.PassRestartCode = $PassRestartCode
     $plan = Resolve-Plan $cli
     $PassRestart = $plan.PassRestartCode
+    $cleanupFilesUsed = $plan.CleanupFiles -or @($plan.Groups | Where-Object CleanupFiles).Count
 
     Invoke-AppxRemoval -Patterns $plan.Appx
 
     $groupResults = @()
     if ($plan.Groups.Count) {
         $entries = @(Get-UninstallEntries)
+        # Read before the uninstalls: Windows Installer forgets a product's components when it is removed.
+        $msiMatched = $cleanupFilesUsed -and @($entries | Where-Object {
+                $e = $_; (Get-EntryIdentity $e) -like 'MSI:*' -and @($plan.Groups | Where-Object { Test-EntryMatch $e $_.Name $_.Publisher $_.Version }).Count
+            }).Count
+        if ($msiMatched) {
+            $watch = [Diagnostics.Stopwatch]::StartNew()
+            $MsiComponents = Get-MsiComponentPaths
+            Write-Line ("Windows Installer components read for the cleanup ({0:N1} s)." -f $watch.Elapsed.TotalSeconds)
+            Write-Line ''
+        }
         $processed = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
         $removed = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
         for ($i = 0; $i -lt $plan.Groups.Count; $i++) {
@@ -1302,7 +1427,10 @@ try {
         Invoke-FileCleanup -Patterns $plan.Portable -UsedFolders @(Get-UsedFolders $(if ($plan.Groups.Count) { $remaining } else { @(Get-UninstallEntries) })) -Type Portable -StopProcesses:$plan.StopProcesses
         Write-Line ''
     }
-    if ($plan.Groups.Count) { Invoke-Cleanup -GroupResults $groupResults -Plan $plan -Remaining $remaining }
+    if ($plan.Groups.Count) {
+        $removedProducts = @($removed | Where-Object { $_ -like 'MSI:*' } | ForEach-Object { $_.Substring(4) })
+        Invoke-Cleanup -GroupResults $groupResults -Plan $plan -Remaining $remaining -RemovedProducts $removedProducts
+    }
     if ($ShortcutRoots.Count) { Remove-DeadShortcuts -Roots @($ShortcutRoots) }
 
     exit (Complete-Run)

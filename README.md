@@ -134,7 +134,7 @@ UnifiedUninstaller.exe -SoftwareName "Contoso Designer*" -Silent -StopProcesses 
   -CleanupRegistryPath "HKLM:\SOFTWARE\Contoso\Designer","HKU:\*\Software\Contoso\Designer"
 ```
 
-- `-CleanupFiles` deletes the install folder (`InstallLocation`) of every software that was removed.
+- `-CleanupFiles` deletes the install folder (`InstallLocation`) of every software that was removed. For MSI products it also deletes the folders and registry keys of the product's components that Windows Installer lists, as long as no other product and no permanent component uses them. This also covers MSI products without an `InstallLocation`.
 - `-CleanupFilesPath` deletes the files and folders you list, recursively and with wildcards. A parent folder left empty is removed as well.
 - `-CleanupRegistryPath` deletes the registry keys you list. `HKU:\*\…` covers every user profile that is loaded. Use it instead of `HKCU:` when you run as SYSTEM, because SYSTEM's own HKCU is not the user's.
 - Shortcuts on desktops, in the Start menu and on the taskbar that now point to a missing file inside a removed folder are deleted automatically.
@@ -227,7 +227,7 @@ Every run also writes its result to the Windows *Application* event log, source 
 | `-AppxPackageName` | AppX/MSIX name pattern(s); removed for all users and deprovisioned. |
 | `-PortablePath` | Folders of portable apps to delete (wildcards allowed). |
 | `-PassRestartCode` | Exit with 3010 instead of 0 when an uninstaller needs a restart. |
-| `-CleanupFiles` | After success: delete the InstallLocation of removed software. |
+| `-CleanupFiles` | After success: delete the InstallLocation and MSI component leftovers of removed software. |
 | `-CleanupFilesPath` | After success: delete these files/folders. |
 | `-CleanupRegistryPath` | After success: delete these keys (`HKLM:\`, `HKCU:\`, `HKU:\`). |
 | `-InputFile` | JSON configuration instead of the parameters above. |
@@ -276,6 +276,7 @@ MSI exit codes 1605 and 1614 (product unknown) count as success only if the unin
 - Unsafe patterns are rejected before anything is uninstalled (exit code 3).
 - Processes are only stopped in folders that pass the same checks, never in all of `Program Files`.
 - Stray values on the command line raise an error instead of silently becoming another parameter.
+- MSI component folders that fail one of these checks are kept and logged without an error, because they were found automatically.
 
 <details>
 <summary>Known folders</summary>
@@ -288,6 +289,7 @@ Known folders include `Program Files`, `ProgramData`, `ProgramData\Microsoft`, `
 
 - Per-user software is found only for users whose profile is loaded, which normally means users who are logged on. Running a per-user uninstaller as SYSTEM often fails, so run those in the user's context.
 - Some uninstallers have no silent mode at all. `-Silent` reports them and doesn't guess switches; `UninstallArguments` can name them.
+- The MSI component cleanup only finds folders that contain a component of the product. Files that the program writes elsewhere, for example to `AppData`, need `-CleanupFilesPath`.
 - EXE uninstallers define their own exit codes. Only 0 (plus 3010/1641) counts as success.
 - Paths longer than 260 characters can only be deleted if long paths are enabled in Windows.
 - Desktop shortcuts are found on `Desktop` and `OneDrive*\Desktop` of each profile, the public desktop, the Start menus and pinned taskbar items.

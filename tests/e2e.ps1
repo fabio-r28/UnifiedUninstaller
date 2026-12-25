@@ -87,6 +87,34 @@ Assert (-not (Test-Path "$env:PUBLIC\Desktop\WuuE2E Tool.lnk")) 'portable shortc
 $r = Invoke-Exe '-PortablePath "C:\Program Files","C:\Users\*\AppData\Local"'
 Assert ($r.Code -eq 1 -and (Test-Path 'C:\Program Files')) 'protected folders refused'
 
+# 7. Windows Installer components: folders and keys that only this product used are cleaned up,
+#    even without InstallLocation. Fake component list as Windows Installer keeps it.
+$msiCode = '{A1B2C3D4-0000-4000-8000-00000000E2E0}'
+$msiPacked = '4D3C2B1A000000040800000000002E0E'; $otherPacked = '4D3C2B1A000000040800000000002E1E'
+$components = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Installer\UserData\S-1-5-18\Components'
+New-Item -ItemType Directory -Path "$root\MsiApp\bin", "$root\MsiShared" -Force | Out-Null
+Set-Content "$root\MsiApp\app.exe", "$root\MsiApp\bin\lib.dll", "$root\MsiApp\created-later.log", "$root\MsiShared\own.dll", "$root\MsiShared\other.dll" 'fake'
+New-Item -Path 'HKLM:\SOFTWARE\WuuE2EMsiVendor\MsiApp' -Force | New-ItemProperty -Name Version -Value 1 | Out-Null
+$fake = [ordered]@{
+    'E2E0000000000000000000000000C001' = @{ $msiPacked = "$root\MsiApp\app.exe" }
+    'E2E0000000000000000000000000C002' = @{ $msiPacked = "$root\MsiApp\bin\lib.dll" }
+    'E2E0000000000000000000000000C003' = @{ $msiPacked = '22:\SOFTWARE\WuuE2EMsiVendor\MsiApp\Version' }
+    'E2E0000000000000000000000000C004' = @{ $msiPacked = "$root\MsiShared\own.dll" }
+    'E2E0000000000000000000000000C005' = @{ $otherPacked = "$root\MsiShared\other.dll" }
+}
+foreach ($c in $fake.GetEnumerator()) {
+    $k = New-Item -Path "$components\$($c.Key)" -Force
+    foreach ($v in $c.Value.GetEnumerator()) { $null = New-ItemProperty -Path $k.PSPath -Name $v.Key -Value $v.Value -Force }
+}
+Set-Content "$root\msi-remove.cmd" "@reg delete `"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\$msiCode`" /f >nul`r`n@exit /b 0"
+New-ArpEntry $msiCode @{ DisplayName = 'WuuE2E Msi App'; UninstallString = "`"$root\msi-remove.cmd`""; QuietUninstallString = "`"$root\msi-remove.cmd`"" }
+$r = Invoke-Exe '-SoftwareName "WuuE2E Msi*" -Silent -CleanupFiles'
+Assert ($r.Code -eq 0) 'MSI uninstall with component cleanup exits with 0'
+Assert (-not (Test-Path "$root\MsiApp")) 'component folder deleted without InstallLocation'
+Assert (-not (Test-Path 'HKLM:\SOFTWARE\WuuE2EMsiVendor')) 'component registry key deleted'
+Assert (Test-Path "$root\MsiShared\other.dll") 'folder shared with another product kept'
+Remove-Item -Path "$components\E2E0000000000000000000000000C00*" -Recurse -Force
+
 # 8. UninstallArguments from JSON, and exit code 3010 with PassRestartCode
 Set-Content "$root\args.cmd" "@echo %*> $root\args.txt`r`n@reg delete `"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\WuuE2EArgs`" /f >nul`r`n@exit /b 3010"
 New-ArpEntry 'WuuE2EArgs' @{ DisplayName = 'WuuE2E Args App'; UninstallString = "`"$root\args.cmd`" /remove" }
@@ -97,6 +125,6 @@ Assert ((Get-Content "$root\args.txt" -Raw) -match '/remove /quiet /norestart') 
 $r = Invoke-Exe '-SoftwareName "NoSuchApp*" -PassRestartCode -WhatIf'
 Assert ($r.Code -eq 0) '-PassRestartCode accepted on the command line'
 
-Remove-Item $root, "$env:PUBLIC\Desktop\WuuE2E Other.lnk" -Recurse -Force -ErrorAction SilentlyContinue
+Remove-Item $root, "$env:PUBLIC\Desktop\WuuE2E Other.lnk", 'HKLM:\SOFTWARE\WuuE2EMsiVendor' -Recurse -Force -ErrorAction SilentlyContinue
 if ($failures) { throw "$failures end-to-end check(s) failed." }
 Write-Host 'All end-to-end checks passed.' -ForegroundColor Green

@@ -149,6 +149,37 @@ Describe 'Get-UninstallCommand' {
     }
 }
 
+Describe 'Windows Installer component cleanup' {
+    It 'turns key path <KeyPath> into <Expected>' -ForEach @(
+        @{ KeyPath = 'C:\Program Files\Contoso\App\app.exe'; Expected = 'Folder C:\Program Files\Contoso\App' }
+        @{ KeyPath = 'C:\Program Files\Contoso\App\'; Expected = 'Folder C:\Program Files\Contoso\App' }
+        @{ KeyPath = '22:\SOFTWARE\Contoso\App\Version'; Expected = 'Registry HKLM:\SOFTWARE\Contoso\App' }
+        @{ KeyPath = '02:\SOFTWARE\Contoso\App\Version'; Expected = 'Registry HKLM:\SOFTWARE\WOW6432Node\Contoso\App' }
+        @{ KeyPath = '01:\Software\Contoso\App\Value'; Expected = 'Registry HKU:\S-1-5-21-1-2-3-1001\Software\Contoso\App' }
+        @{ KeyPath = '22:\SOFTWARE\Contoso\Version'; Expected = '' }
+        @{ KeyPath = '00:\CLSID\{1}\InprocServer32\'; Expected = '' }
+        @{ KeyPath = 'C?\Program Files\Contoso\a.exe'; Expected = '' }
+        @{ KeyPath = 'C:\a.exe'; Expected = '' }
+        @{ KeyPath = ''; Expected = '' }
+    ) {
+        $r = ConvertFrom-MsiKeyPath $KeyPath 'S-1-5-21-1-2-3-1001' $true
+        "$(if ($r) { "$($r.Kind) $($r.Path)" })" | Should -Be $Expected
+    }
+    It 'cleans only folders and keys that no other product or permanent component uses' {
+        $a = '{11111111-1111-1111-1111-111111111111}'; $b = '{22222222-2222-2222-2222-222222222222}'
+        function C([string[]]$Paths) { , @($Paths | ForEach-Object { [pscustomobject]@{ Sid = 'S-1-5-18'; KeyPath = $_ } }) }
+        $map = @{
+            (ConvertTo-PackedGuid $a) = C 'C:\P\Contoso\App\a.exe', 'C:\P\Contoso\App\bin\b.dll', 'C:\P\Contoso\Shared\s.dll', 'C:\P\Contoso\Perm\p.dll', '22:\SOFTWARE\Contoso\App\V'
+            (ConvertTo-PackedGuid $b) = C 'C:\P\Contoso\Shared\t.dll'
+            '00000000000000000000000000000000' = C 'C:\P\Contoso\Perm\q.dll'
+        }
+        $r = @(Get-MsiLeftovers -Components $map -Products $a -RemovedProducts $a)
+        @($r | ForEach-Object { "$($_.Kind) $($_.Path)" }) | Should -Be @('Folder C:\P\Contoso\App', 'Registry HKLM:\SOFTWARE\Contoso\App')
+        $r = @(Get-MsiLeftovers -Components $map -Products $a -RemovedProducts $a, $b)
+        @($r | Where-Object Kind -eq Folder | ForEach-Object Path) | Should -Be @('C:\P\Contoso\App', 'C:\P\Contoso\Shared')
+    }
+}
+
 Describe 'Test-SafeDeletePath' {
     BeforeAll {
         $protected = 'C:\Program Files', 'C:\Program Files (x86)', 'C:\ProgramData', 'C:\ProgramData\Microsoft', 'C:\Program Files\Common Files'
