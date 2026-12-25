@@ -7,7 +7,7 @@ body:
     id: version
     attributes:
       label: UnifiedUninstaller version
-      description: First line of the output, e.g. "UnifiedUninstaller 1.0.0".
+      description: The line below the banner, e.g. "UnifiedUninstaller 1.1.0".
     validations:
       required: true
   - type: dropdown

@@ -160,10 +160,13 @@ $ShortcutRoots = [System.Collections.Generic.HashSet[string]]::new([StringCompar
 #region Output and results
 
 function Write-Line {
-    param([AllowEmptyString()][string]$Text = '', [ValidateSet('Info', 'Warn', 'Error')][string]$Level = 'Info')
+    param([AllowEmptyString()][string]$Text = '', [ValidateSet('Info', 'Ok', 'Warn', 'Fail', 'Error')][string]$Level = 'Info')
 
-    if ($Level -eq 'Error') { [Console]::Error.WriteLine($Text) }
+    # Error goes to stderr, all other levels to stdout; Ok green, Warn yellow, Fail and Error red
+    if ($Level -eq 'Error') { [Console]::ForegroundColor = 'Red'; [Console]::Error.WriteLine($Text); [Console]::ResetColor() }
+    elseif ($Level -eq 'Ok') { Write-Host $Text -ForegroundColor Green }
     elseif ($Level -eq 'Warn') { Write-Host $Text -ForegroundColor Yellow }
+    elseif ($Level -eq 'Fail') { Write-Host $Text -ForegroundColor Red }
     else { Write-Host $Text }
 
     if ($script:LogFile) {
@@ -889,7 +892,7 @@ function Remove-Folder {
         [void]$script:ShortcutRoots.Add($Path)
     }
     catch {
-        Write-Line "  Delete failed: $Path - $($_.Exception.Message)" Warn
+        Write-Line "  Delete failed: $Path - $($_.Exception.Message)" Fail
         Add-Result -Type $Type -Name $Path -Status Failed -Message $_.Exception.Message
         return $false
     }
@@ -982,7 +985,7 @@ function Invoke-RegistryCleanup {
                 Add-Result -Type Cleanup -Name $name -Status OK -Message 'Deleted'
             }
             catch {
-                Write-Line "  Delete failed: $name - $($_.Exception.Message)" Warn
+                Write-Line "  Delete failed: $name - $($_.Exception.Message)" Fail
                 Add-Result -Type Cleanup -Name $name -Status Failed -Message $_.Exception.Message
                 continue
             }
@@ -1062,8 +1065,8 @@ function Invoke-AppxRemoval {
         if (-not $found.Count) { Write-Line "  No package matches '$pattern'."; continue }
         foreach ($pkg in $found) {
             if (-not (Test-ShouldProcess -Target $pkg.Name -Action 'Remove AppX package for all users' -Type AppX -Name $pkg.Name)) { continue }
-            try { & $pkg.Remove $pkg.Id; Write-Line "  Removed: $($pkg.Name)"; Add-Result -Type AppX -Name $pkg.Name -Status OK }
-            catch { Write-Line "  Failed: $($pkg.Name) - $($_.Exception.Message)" Warn; Add-Result -Type AppX -Name $pkg.Name -Status Failed -Message $_.Exception.Message }
+            try { & $pkg.Remove $pkg.Id; Write-Line "  Removed: $($pkg.Name)" Ok; Add-Result -Type AppX -Name $pkg.Name -Status OK }
+            catch { Write-Line "  Failed: $($pkg.Name) - $($_.Exception.Message)" Fail; Add-Result -Type AppX -Name $pkg.Name -Status Failed -Message $_.Exception.Message }
         }
     }
     Write-Line ''
@@ -1119,7 +1122,7 @@ function Invoke-SoftwareGroup {
         if ($code -in 1641, 3010) { $script:RebootRequired = $true }
 
         if ($ok) {
-            Write-Line "    OK (exit code $code)"
+            Write-Line "    OK (exit code $code)" Ok
             Add-Result -Type Software -Name $name -Status OK -Code $code -Message $text
             $succeeded = $true
             [void]$Removed.Add($id)
@@ -1128,7 +1131,7 @@ function Invoke-SoftwareGroup {
         }
         else {
             $hint = if ($null -ne $code) { $ExitCodeHints[[int]$code] }
-            Write-Line "    FAILED (exit code $code): $text" Warn
+            Write-Line "    FAILED (exit code $code): $text" Fail
             if ($hint) { Write-Line "    Hint: $hint" Warn }
             Add-Result -Type Software -Name $name -Status Failed -Code $code -Message $text -Hint $hint -Detail $command.MsiLog
             $failed = $true
@@ -1177,7 +1180,7 @@ function Complete-Run {
     Write-Line ('-' * 72)
     if ($WhatIfPreference) { Write-Line "Preview: $($preview.Count) planned action(s), nothing was changed." }
     Write-Line "Succeeded: $($ok.Count)   Failed: $($failed.Count)"
-    foreach ($r in $ok) { Write-Line "  OK      $($r.Type): $($r.Name)" }
+    foreach ($r in $ok) { Write-Line "  OK      $($r.Type): $($r.Name)" Ok }
     foreach ($r in $failed) {
         $code = if ($null -ne $r.Code) { " (exit code $($r.Code))" } else { '' }
         Write-Line "  FAILED  $($r.Type): $($r.Name)$code - $($r.Message)" Error
@@ -1193,9 +1196,9 @@ function Complete-Run {
         4 { 'Cleanup error' }
         3010 { 'Success, restart required' }
     }
-    Write-Line "Result: $status (exit code $exitCode)"
-
     $bmaType = if ($exitCode -eq 0 -and -not $RebootRequired) { 1 } elseif ($exitCode -in 0, 2, 3010) { 2 } else { 4 }
+    $level = @{ 1 = 'Ok'; 2 = 'Warn'; 4 = 'Fail' }[$bmaType]
+    Write-Line "Result: $status (exit code $exitCode)" $level
     $bmaText = "$ToolName | $status | exit code $exitCode"
     if ($ok.Count) { $bmaText += " | OK: $(($ok | ForEach-Object Name) -join ', ')" }
     if ($failed.Count) { $bmaText += " | Failed: $(($failed | ForEach-Object { "$($_.Name): $($_.Code) $($_.Message)" }) -join '; ')" }
@@ -1219,6 +1222,17 @@ if ($MyInvocation.InvocationName -eq '.') { return } # dot-sourced by the tests:
 
 $Cmdlet = $PSCmdlet
 $ProtectedPaths = $null
+
+Write-Host @'
+ _   _       _  __ _          _ _   _       _           _        _ _
+| | | |_ __ (_)/ _(_) ___  __| | | | |_ __ (_)_ __  ___| |_ __ _| | | ___ _ __
+| | | | '_ \| | |_| |/ _ \/ _` | | | | '_ \| | '_ \/ __| __/ _` | | |/ _ \ '__|
+| |_| | | | | |  _| |  __/ (_| | |_| | | | | | | | \__ \ || (_| | | |  __/ |
+ \___/|_| |_|_|_| |_|\___|\__,_|\___/|_| |_|_|_| |_|___/\__\__,_|_|_|\___|_|
+
+Copyright (c) 2026 Fabio Rummel | https://github.com/fabio-r28/UnifiedUninstaller
+
+'@
 
 if ($Help) {
     $null = New-Item -Path "Function:\$ToolName" -Value $MyInvocation.MyCommand.ScriptBlock -Force
