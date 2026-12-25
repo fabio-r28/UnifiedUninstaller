@@ -18,7 +18,8 @@
     },
     {
       "Name": "Fabrikam Viewer*",
-      "Publisher": "Fabrikam*"
+      "Publisher": "Fabrikam*",
+      "UninstallArguments": "/uninstall /quiet"
     }
   ],
   "Appx": [

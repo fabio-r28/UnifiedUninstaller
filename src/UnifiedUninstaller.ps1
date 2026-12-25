@@ -13,6 +13,7 @@
       2. Windows Installer: msiexec /x {ProductCode} /qn /norestart
       3. Autodesk ODIS (-q), Inno Setup (/VERYSILENT /SUPPRESSMSGBOXES /NORESTART), NSIS (/S)
     Software without a known silent method is skipped and reported. It is never started with a UI.
+    In a JSON file, "UninstallArguments" names the switches for one product yourself.
 
     Cleanup runs after all uninstallers, and only for software whose uninstall fully succeeded.
     Every folder and registry key is checked against protected locations before it is deleted.
@@ -342,8 +343,12 @@ function Resolve-Plan {
         $plan.Portable = @($json.Portable | Where-Object { $_ })
         foreach ($item in @($json.Software | Where-Object { $_ })) {
             if ([string]::IsNullOrWhiteSpace($item.Name)) { Stop-WithConfigError 'Every "Software" entry needs a "Name".' }
+            if ($null -ne $item.UninstallArguments -and ($item.UninstallArguments -isnot [string] -or $item.UninstallArguments -match '[\r\n]')) {
+                Stop-WithConfigError "`"UninstallArguments`" of '$($item.Name)' must be one line of text."
+            }
             $plan.Groups.Add([pscustomobject]@{
                 Name = "$($item.Name)".Trim(); Publisher = $item.Publisher; Version = $item.Version
+                UninstallArguments = "$($item.UninstallArguments)".Trim()
                 CleanupFiles = [bool]$item.CleanupFiles
                 CleanupFilesPath = @($item.CleanupFilesPath | Where-Object { $_ })
                 CleanupRegistryPath = @($item.CleanupRegistryPath | Where-Object { $_ })
@@ -361,6 +366,7 @@ function Resolve-Plan {
         for ($i = 0; $i -lt $names.Count; $i++) {
             $plan.Groups.Add([pscustomobject]@{
                 Name = $names[$i]; Publisher = Get-ListValue $Cli.SoftwarePublisher $i; Version = Get-ListValue $Cli.SoftwareVersion $i
+                UninstallArguments = ''
                 CleanupFiles = $false; CleanupFilesPath = @(); CleanupRegistryPath = @()
             })
         }
@@ -591,7 +597,9 @@ function Get-VendorSilentCommand {
 }
 
 function Get-UninstallCommand {
-    param($Entry, [switch]$Silent, [string]$MsiLogDir)
+    # ExtraArguments: switches the admin named for this product ("UninstallArguments" in JSON).
+    # They are added to the UninstallString (or, for MSI, to the msiexec call) and count as silent.
+    param($Entry, [switch]$Silent, [string]$MsiLogDir, [string]$ExtraArguments)
 
     $quiet = $Entry.QuietUninstallString
     $normal = $Entry.UninstallString
@@ -601,7 +609,11 @@ function Get-UninstallCommand {
     $isMsi = $productCode -and ($Entry.WindowsInstaller -or $looksMsi -or (Test-MsiProductRegistered $productCode))
 
     $line = $null; $method = $null
-    if (-not $Silent) {
+    $base = if ($normal) { $normal } else { $quiet }
+    if ($ExtraArguments -and $base -and -not $isMsi -and $base -notmatch '(?i)\bmsiexec(\.exe)?\b|\.msi"?(\s|$)') {
+        $line, $method = "$base $ExtraArguments", 'UninstallString + UninstallArguments'
+    }
+    elseif (-not $Silent) {
         if ($normal) { $line, $method = $normal, 'UninstallString' }
         elseif ($quiet) { $line, $method = $quiet, 'QuietUninstallString' }
     }
@@ -625,6 +637,7 @@ function Get-UninstallCommand {
         }
         $file = "$env:SystemRoot\System32\msiexec.exe"
         $arguments = Format-MsiArguments -Arguments $arguments -ProductCode $productCode -Silent:$Silent -LogFile $msiLog
+        if ($ExtraArguments) { $arguments = "$arguments $ExtraArguments"; $method = "$method + UninstallArguments" }
         $isMsiCommand = $true
     }
     elseif ($cmd.File -match '(?i)\.(cmd|bat)$') {
@@ -1049,7 +1062,7 @@ function Invoke-SoftwareGroup {
             continue
         }
 
-        $command = Get-UninstallCommand -Entry $entry -Silent:$Plan.Silent -MsiLogDir $script:LogDir
+        $command = Get-UninstallCommand -Entry $entry -Silent:$Plan.Silent -MsiLogDir $script:LogDir -ExtraArguments $Group.UninstallArguments
         if (-not $command) {
             $why = if ($Plan.Silent) { 'no known silent uninstall method' } else { 'no uninstall command' }
             Write-Line "  $name - skipped: $why ($($entry.Source))" Warn

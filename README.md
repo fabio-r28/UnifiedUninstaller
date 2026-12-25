@@ -188,7 +188,7 @@ UnifiedUninstaller.exe -InputFile "C:\Deploy\uninstall.json"
       "CleanupFilesPath": [ "C:\\ProgramData\\Contoso\\Designer" ],
       "CleanupRegistryPath": [ "HKLM:\\SOFTWARE\\Contoso\\Designer", "HKU:\\*\\Software\\Contoso\\Designer" ]
     },
-    { "Name": "Fabrikam Viewer*", "Publisher": "Fabrikam*" }
+    { "Name": "Fabrikam Viewer*", "Publisher": "Fabrikam*", "UninstallArguments": "/uninstall /quiet" }
   ],
   "Appx": [ "Microsoft.BingNews" ],
   "Portable": [ "C:\\Tools\\PuTTY" ]
@@ -198,6 +198,8 @@ UnifiedUninstaller.exe -InputFile "C:\Deploy\uninstall.json"
 </details>
 
 Cleanup in the file belongs to each software entry, so one failed product doesn't block the cleanup of another. Save the file as UTF-8.
+
+`UninstallArguments` is for software without a known silent method: write the vendor's switches there. They are added to the product's `UninstallString`, for MSI products to the `msiexec` call, and the uninstaller then also runs with `-Silent`.
 
 ### 9. Deployment tools
 
@@ -255,7 +257,7 @@ For every match, `-Silent` takes the first of these that applies:
    - **Inno Setup** (`unins000.exe` or its version info): adds `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART`.
    - **NSIS** (version info or the NSIS header in the file): adds `/S`.
 
-Anything else is skipped with *no known silent uninstall method*. Look up the vendor's silent switch and run the uninstaller yourself in that case.
+Anything else is skipped with *no known silent uninstall method*. Look up the vendor's silent switch and put it into `UninstallArguments` in a [JSON file](#8-use-a-json-file). The uninstaller then runs with those switches instead of the steps above; for MSI products they are added to the `msiexec` call.
 
 MSI exit codes 1605 and 1614 (product unknown) count as success only if the uninstall entry is gone afterwards, for example because a bundle already removed its own MSI. A per-user MSI run as SYSTEM also returns 1605 while staying installed; that is reported as a failure. Entries that disappeared during the run are skipped.
 
@@ -281,7 +283,7 @@ Known folders include `Program Files`, `ProgramData`, `ProgramData\Microsoft`, `
 ## Limitations
 
 - Per-user software is found only for users whose profile is loaded, which normally means users who are logged on. Running a per-user uninstaller as SYSTEM often fails, so run those in the user's context.
-- Some uninstallers have no silent mode at all. `-Silent` reports them and doesn't guess switches.
+- Some uninstallers have no silent mode at all. `-Silent` reports them and doesn't guess switches; `UninstallArguments` can name them.
 - EXE uninstallers define their own exit codes. Only 0 (plus 3010/1641) counts as success.
 - Paths longer than 260 characters can only be deleted if long paths are enabled in Windows.
 - Desktop shortcuts are found on `Desktop` and `OneDrive*\Desktop` of each profile, the public desktop, the Start menus and pinned taskbar items.

@@ -131,6 +131,18 @@ Describe 'Get-UninstallCommand' {
     It 'runs the normal UninstallString without -Silent' {
         (Get-UninstallCommand -Entry (New-Entry @{ UninstallString = "`"$plain`" /x"; QuietUninstallString = 'q.exe' })).Arguments | Should -Be '/x'
     }
+    It 'adds UninstallArguments to the UninstallString and treats it as silent' {
+        $e = New-Entry @{ UninstallString = "`"$plain`" -remove"; QuietUninstallString = "`"$plain`" -q" }
+        $c = Get-UninstallCommand -Silent -Entry $e -ExtraArguments '/s /v"/qn"'
+        $c.Method | Should -Be 'UninstallString + UninstallArguments'
+        $c.Arguments | Should -Be '-remove /s /v"/qn"'
+    }
+    It 'adds UninstallArguments to the msiexec call of an MSI product' {
+        $e = New-Entry @{ UninstallString = "MsiExec.exe /X$Guid"; KeyName = $Guid; WindowsInstaller = $true }
+        $c = Get-UninstallCommand -Silent -Entry $e -ExtraArguments 'REBOOT=ReallySuppress'
+        $c.Arguments | Should -Be "/X$Guid /qn /norestart REBOOT=ReallySuppress"
+        $c.Method | Should -Be 'MSI + UninstallArguments'
+    }
     It 'wraps .cmd files in cmd.exe' {
         $c = Get-UninstallCommand -Entry (New-Entry @{ UninstallString = '"C:\App\remove.cmd" all' })
         $c.Arguments | Should -Be '/d /s /c ""C:\App\remove.cmd" all"'
@@ -271,6 +283,16 @@ Describe 'Resolve-Plan' {
         (Resolve-Plan @{ InputFile = $file; TimeoutMinutes = 60 }).Groups.Count | Should -Be 0
         [IO.File]::WriteAllText($file, '{ "TimeoutMinutes": -5, "Appx": [ "Contoso.App" ] }')
         { Resolve-Plan @{ InputFile = $file; TimeoutMinutes = 60 } } | Should -Throw '*1-1440*'
+        Remove-Item -LiteralPath $file
+    }
+    It 'reads UninstallArguments from JSON' {
+        $file = Join-Path ([IO.Path]::GetTempPath()) ("wuu-" + [guid]::NewGuid() + '.json')
+        [IO.File]::WriteAllText($file, '{ "Software": [ { "Name": "A*", "UninstallArguments": " /quiet " }, { "Name": "B*" } ] }')
+        $plan = Resolve-Plan @{ InputFile = $file; TimeoutMinutes = 60 }
+        $plan.Groups[0].UninstallArguments | Should -Be '/quiet'
+        $plan.Groups[1].UninstallArguments | Should -Be ''
+        [IO.File]::WriteAllText($file, '{ "Software": [ { "Name": "A*", "UninstallArguments": [ "/a", "/b" ] } ] }')
+        { Resolve-Plan @{ InputFile = $file; TimeoutMinutes = 60 } } | Should -Throw '*one line of text*'
         Remove-Item -LiteralPath $file
     }
     It 'accepts the shipped example file' {
