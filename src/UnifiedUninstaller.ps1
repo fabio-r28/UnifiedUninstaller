@@ -19,8 +19,8 @@
     Every folder and registry key is checked against protected locations before it is deleted.
     -WhatIf previews every action without changing anything.
 
-    If the baramundi Management Agent is installed, the final status is also written to the
-    baramundi server log through BMACmd.exe.
+    The final status goes to the Windows Application event log (source UnifiedUninstaller) and,
+    if the baramundi Management Agent is installed, to the baramundi server log through BMACmd.exe.
 
     Exit codes:
       0     Success, or nothing matched the filters
@@ -265,6 +265,27 @@ function Write-BmaLog {
     catch { Write-Line "baramundi BMACmd.exe failed: $($_.Exception.Message)" Warn }
 }
 
+function Write-EventLogEntry {
+    # Application log, source UnifiedUninstaller. Registering the source once needs admin rights.
+    param([int]$Type, [string]$Text)
+    if ($WhatIfPreference) { return }
+    $entryType, $eventId = switch ($Type) { 1 { 'Information', 1000 } 2 { 'Warning', 1001 } default { 'Error', 1002 } }
+    $message = ($Text -replace ' \| ', [Environment]::NewLine)
+    if ($message.Length -gt 30000) { $message = $message.Substring(0, 30000) }
+    try {
+        if (-not [Diagnostics.EventLog]::SourceExists($ToolName)) { [Diagnostics.EventLog]::CreateEventSource($ToolName, 'Application') }
+        [Diagnostics.EventLog]::WriteEntry($ToolName, $message, $entryType, $eventId)
+    }
+    catch { Write-Line "Event log entry not written: $($_.Exception.Message)" }
+}
+
+function Write-StatusLog {
+    # Type: 1 = info, 2 = warning, 4 = error
+    param([int]$Type, [string]$Text)
+    Write-EventLogEntry -Type $Type -Text $Text
+    Write-BmaLog -Type $Type -Text $Text
+}
+
 #endregion
 
 #region Configuration
@@ -297,7 +318,7 @@ function Repair-ListArgument {
 function Stop-WithConfigError {
     param([string]$Message)
     Write-Line "Configuration error: $Message" Error
-    Write-BmaLog -Type 4 -Text "$ToolName | ERROR | exit code 3 | $Message"
+    Write-StatusLog -Type 4 -Text "$ToolName | ERROR | exit code 3 | $Message"
     exit 3
 }
 
@@ -1178,7 +1199,7 @@ function Complete-Run {
     $bmaText = "$ToolName | $status | exit code $exitCode"
     if ($ok.Count) { $bmaText += " | OK: $(($ok | ForEach-Object Name) -join ', ')" }
     if ($failed.Count) { $bmaText += " | Failed: $(($failed | ForEach-Object { "$($_.Name): $($_.Code) $($_.Message)" }) -join '; ')" }
-    Write-BmaLog -Type $bmaType -Text $bmaText
+    Write-StatusLog -Type $bmaType -Text $bmaText
     return $exitCode
 }
 
@@ -1274,7 +1295,7 @@ try {
 }
 catch {
     Write-Line "Unexpected error: $($_.Exception.Message) ($($_.InvocationInfo.PositionMessage))" Error
-    Write-BmaLog -Type 4 -Text "$ToolName | ERROR | exit code 5 | $($_.Exception.Message)"
+    Write-StatusLog -Type 4 -Text "$ToolName | ERROR | exit code 5 | $($_.Exception.Message)"
     exit 5
 }
 

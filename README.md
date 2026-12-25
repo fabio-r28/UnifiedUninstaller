@@ -212,6 +212,8 @@ Cleanup in the file belongs to each software entry, so one failed product doesn'
 
 The script restarts itself in 64-bit PowerShell when a 32-bit agent starts it. The `.exe` always runs as 64-bit on 64-bit Windows.
 
+Every run also writes its result to the Windows *Application* event log, source `UnifiedUninstaller`: event ID 1000 for success, 1001 for a warning or a needed restart, 1002 for an error. Registering the source needs administrator rights once. Without them the entry is skipped.
+
 ## Parameters
 
 | Parameter | Description |

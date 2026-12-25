@@ -68,6 +68,8 @@ Assert (-not (Test-Path 'HKLM:\SOFTWARE\WuuE2EVendor')) 'registry key and empty 
 Assert (-not (Test-Path "$env:PUBLIC\Desktop\WuuE2E App.lnk")) 'dead shortcut deleted'
 Assert (Test-Path "$env:PUBLIC\Desktop\WuuE2E Other.lnk") 'unrelated shortcut kept'
 Assert ((Get-Content "$root\Logs\UnifiedUninstaller.log" -Raw) -match 'restart required') 'log file written'
+$event = Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'UnifiedUninstaller' } -MaxEvents 1 -ErrorAction SilentlyContinue
+Assert ($event -and $event.Message -match 'WuuE2E Test App') 'event log entry written'
 
 # 5. Unknown EXE uninstaller is skipped with -Silent
 Set-Content "$root\unknown.exe" 'MZ not an installer'
