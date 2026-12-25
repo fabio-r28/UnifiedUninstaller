@@ -199,15 +199,15 @@ UnifiedUninstaller.exe -InputFile "C:\Deploy\uninstall.json"
 
 Cleanup in the file belongs to each software entry, so one failed product doesn't block the cleanup of another. Save the file as UTF-8.
 
-`UninstallArguments` is for software without a known silent method: write the vendor's switches there. They are added to the product's `UninstallString`, for MSI products to the `msiexec` call, and the uninstaller then also runs with `-Silent`.
+`UninstallArguments` is for software without a known silent method: write the vendor's switches there. They are added to the product's `UninstallString`, for MSI products to the `msiexec` call, and the uninstaller then also runs with `-Silent`. `"PassRestartCode": true` works like the parameter of the same name.
 
 ### 9. Deployment tools
 
 | Tool | How to run it |
 |---|---|
 | **baramundi** | An *Execute* step running `UnifiedUninstaller.exe -SoftwareName "…" -Silent -Log` as the local system account. If the baramundi agent is installed, the result is also written to the baramundi server log, with or without `-Log` (type 1 = success, 2 = warning or restart needed, 4 = error), with the failed software, exit codes and reasons. A failure to write that entry never changes the exit code. |
-| **Intune** (Win32 app) | Uninstall command: `UnifiedUninstaller.exe -SoftwareName "…" -Silent`. Code 0 means success. Intune treats any code you don't list (1-5) as a failure. |
-| **ConfigMgr / MECM** | Program or application uninstall command line as above, running with administrative rights. |
+| **Intune** (Win32 app) | Uninstall command: `UnifiedUninstaller.exe -SoftwareName "…" -Silent -PassRestartCode`. Code 0 means success, and Intune handles 3010 as a soft reboot. Intune treats any code you don't list (1-5) as a failure. |
+| **ConfigMgr / MECM** | Program or application uninstall command line as above, running with administrative rights. ConfigMgr also handles 3010 as a soft reboot. |
 | **GPO / scheduled task** | Run as SYSTEM, with `-Log`. |
 
 The script restarts itself in 64-bit PowerShell when a 32-bit agent starts it. The `.exe` always runs as 64-bit on 64-bit Windows.
@@ -224,6 +224,7 @@ The script restarts itself in 64-bit PowerShell when a 32-bit agent starts it. T
 | `-TimeoutMinutes` | Maximum time per uninstaller including its setup child processes (default 60). A browser page the uninstaller opens is not waited for. |
 | `-AppxPackageName` | AppX/MSIX name pattern(s); removed for all users and deprovisioned. |
 | `-PortablePath` | Folders of portable apps to delete (wildcards allowed). |
+| `-PassRestartCode` | Exit with 3010 instead of 0 when an uninstaller needs a restart. |
 | `-CleanupFiles` | After success: delete the InstallLocation of removed software. |
 | `-CleanupFilesPath` | After success: delete these files/folders. |
 | `-CleanupRegistryPath` | After success: delete these keys (`HKLM:\`, `HKCU:\`, `HKU:\`). |
@@ -242,8 +243,9 @@ The script restarts itself in 64-bit PowerShell when a 32-bit agent starts it. T
 | 3 | Configuration error: wrong parameters, invalid JSON, unsafe cleanup path. Nothing was changed. |
 | 4 | Cleanup error: the uninstall worked but something could not be deleted. |
 | 5 | Unexpected internal error. |
+| 3010 | Success, restart required. Only with `-PassRestartCode`. |
 
-A restart required by an uninstaller (MSI 3010/1641) still returns 0. The summary, the log and the baramundi server log say that a restart is needed. Failure details also go to STDERR.
+A restart required by an uninstaller (MSI 3010/1641) returns 0, or 3010 with `-PassRestartCode`. The summary, the log and the baramundi server log say that a restart is needed. Failure details also go to STDERR.
 
 ## How silent uninstall works
 

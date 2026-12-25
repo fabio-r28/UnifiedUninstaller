@@ -243,6 +243,11 @@ Describe 'Get-ExitCode' {
     It 'returns 0 in preview mode' {
         Get-ExitCode -Results @(New-Result 'Software' 'Failed') -Preview $true | Should -Be 0
     }
+    It 'returns 3010 for a needed restart only on full success' {
+        Get-ExitCode -Results @(New-Result 'Software' 'OK') -Preview $false -Restart $true | Should -Be 3010
+        Get-ExitCode -Results @((New-Result 'Software' 'OK'), (New-Result 'Software' 'Failed')) -Preview $false -Restart $true | Should -Be 2
+        Get-ExitCode -Results @(New-Result 'Software' 'OK') -Preview $true -Restart $true | Should -Be 0
+    }
 }
 
 Describe 'Resolve-Plan' {
@@ -285,10 +290,11 @@ Describe 'Resolve-Plan' {
         { Resolve-Plan @{ InputFile = $file; TimeoutMinutes = 60 } } | Should -Throw '*1-1440*'
         Remove-Item -LiteralPath $file
     }
-    It 'reads UninstallArguments from JSON' {
+    It 'reads UninstallArguments and PassRestartCode from JSON' {
         $file = Join-Path ([IO.Path]::GetTempPath()) ("wuu-" + [guid]::NewGuid() + '.json')
-        [IO.File]::WriteAllText($file, '{ "Software": [ { "Name": "A*", "UninstallArguments": " /quiet " }, { "Name": "B*" } ] }')
+        [IO.File]::WriteAllText($file, '{ "PassRestartCode": true, "Software": [ { "Name": "A*", "UninstallArguments": " /quiet " }, { "Name": "B*" } ] }')
         $plan = Resolve-Plan @{ InputFile = $file; TimeoutMinutes = 60 }
+        $plan.PassRestartCode | Should -BeTrue
         $plan.Groups[0].UninstallArguments | Should -Be '/quiet'
         $plan.Groups[1].UninstallArguments | Should -Be ''
         [IO.File]::WriteAllText($file, '{ "Software": [ { "Name": "A*", "UninstallArguments": [ "/a", "/b" ] } ] }')

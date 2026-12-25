@@ -23,12 +23,13 @@
     baramundi server log through BMACmd.exe.
 
     Exit codes:
-      0  Success, or nothing matched the filters
-      1  Nothing succeeded
-      2  Partly successful
-      3  Configuration error
-      4  Cleanup error
-      5  Unexpected internal error
+      0     Success, or nothing matched the filters
+      1     Nothing succeeded
+      2     Partly successful
+      3     Configuration error
+      4     Cleanup error
+      5     Unexpected internal error
+      3010  Success, restart required (only with -PassRestartCode)
 
 .PARAMETER SoftwareName
     DisplayName pattern(s). Wildcards * and ? are allowed.
@@ -61,6 +62,10 @@
 
 .PARAMETER TimeoutMinutes
     Maximum run time per uninstaller, including the setup processes it starts. Default: 60.
+
+.PARAMETER PassRestartCode
+    Exit with 3010 instead of 0 when an uninstaller asked for a restart, so that Intune or
+    ConfigMgr can schedule it.
 
 .PARAMETER CleanupFiles
     After a successful uninstall, delete the InstallLocation folders of the removed software.
@@ -131,6 +136,7 @@ param(
     [switch]$StopProcesses,
     [ValidateRange(1, 1440)]
     [int]$TimeoutMinutes = 60,
+    [switch]$PassRestartCode,
     [switch]$CleanupFiles,
     [string[]]$CleanupFilesPath,
     [string[]]$CleanupRegistryPath,
@@ -148,6 +154,7 @@ $LogFile = $null
 $LogDir = $null
 $BmaCmd = $null
 $RebootRequired = $false
+$PassRestart = $false
 $ShortcutRoots = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 
 #region Output and results
@@ -191,13 +198,15 @@ function Test-ShouldProcess {
 
 function Get-ExitCode {
     # Cleanup results only decide exit code 4; 1 and 2 are about the uninstalls themselves.
-    param([object[]]$Results, [bool]$Preview)
+    # Restart: an uninstaller asked for a restart and -PassRestartCode is set.
+    param([object[]]$Results, [bool]$Preview, [bool]$Restart)
     if ($Preview) { return 0 }
     if (@($Results | Where-Object { $_.Type -eq 'Cleanup' -and $_.Status -eq 'Failed' }).Count) { return 4 }
     $failed = @($Results | Where-Object { $_.Type -ne 'Cleanup' -and $_.Status -eq 'Failed' })
     $ok = @($Results | Where-Object { $_.Type -ne 'Cleanup' -and $_.Status -eq 'OK' })
     if ($failed.Count -and -not $ok.Count) { return 1 }
     if ($failed.Count) { return 2 }
+    if ($Restart) { return 3010 }
     return 0
 }
 
@@ -319,6 +328,7 @@ function Resolve-Plan {
         Groups = [System.Collections.Generic.List[object]]::new()
         Appx = @($Cli.AppxPackageName | Where-Object { $_ }); Portable = @($Cli.PortablePath | Where-Object { $_ })
         Silent = [bool]$Cli.Silent; StopProcesses = [bool]$Cli.StopProcesses; TimeoutMinutes = $Cli.TimeoutMinutes
+        PassRestartCode = [bool]$Cli.PassRestartCode
         CleanupFiles = [bool]$Cli.CleanupFiles; CleanupFilesPath = @($Cli.CleanupFilesPath | Where-Object { $_ })
         CleanupRegistryPath = @($Cli.CleanupRegistryPath | Where-Object { $_ })
     }
@@ -334,6 +344,7 @@ function Resolve-Plan {
 
         if ($json.Silent) { $plan.Silent = $true }
         if ($json.StopProcesses) { $plan.StopProcesses = $true }
+        if ($json.PassRestartCode) { $plan.PassRestartCode = $true }
         if ($null -ne $json.TimeoutMinutes) {
             $t = 0
             if (-not [int]::TryParse("$($json.TimeoutMinutes)", [ref]$t) -or $t -lt 1 -or $t -gt 1440) { Stop-WithConfigError '"TimeoutMinutes" must be 1-1440.' }
@@ -1137,7 +1148,7 @@ function Invoke-Cleanup {
 }
 
 function Complete-Run {
-    $exitCode = Get-ExitCode -Results $script:Results -Preview $WhatIfPreference
+    $exitCode = Get-ExitCode -Results $script:Results -Preview $WhatIfPreference -Restart ($RebootRequired -and $PassRestart)
     $ok = @($script:Results | Where-Object { $_.Status -eq 'OK' })
     $failed = @($script:Results | Where-Object { $_.Status -eq 'Failed' })
     $preview = @($script:Results | Where-Object { $_.Status -eq 'Preview' })
@@ -1159,10 +1170,11 @@ function Complete-Run {
         1 { 'Nothing succeeded' }
         2 { 'Partly successful' }
         4 { 'Cleanup error' }
+        3010 { 'Success, restart required' }
     }
     Write-Line "Result: $status (exit code $exitCode)"
 
-    $bmaType = if ($exitCode -eq 0 -and -not $RebootRequired) { 1 } elseif ($exitCode -in 0, 2) { 2 } else { 4 }
+    $bmaType = if ($exitCode -eq 0 -and -not $RebootRequired) { 1 } elseif ($exitCode -in 0, 2, 3010) { 2 } else { 4 }
     $bmaText = "$ToolName | $status | exit code $exitCode"
     if ($ok.Count) { $bmaText += " | OK: $(($ok | ForEach-Object Name) -join ', ')" }
     if ($failed.Count) { $bmaText += " | Failed: $(($failed | ForEach-Object { "$($_.Name): $($_.Code) $($_.Message)" }) -join '; ')" }
@@ -1232,8 +1244,9 @@ try {
     $cli = @{}
     foreach ($name in $listParams + 'InputFile') { $cli[$name] = @($PSBoundParameters[$name] | Where-Object { $_ }) }
     $cli.InputFile = $InputFile; $cli.Silent = $Silent; $cli.StopProcesses = $StopProcesses
-    $cli.TimeoutMinutes = $TimeoutMinutes; $cli.CleanupFiles = $CleanupFiles
+    $cli.TimeoutMinutes = $TimeoutMinutes; $cli.CleanupFiles = $CleanupFiles; $cli.PassRestartCode = $PassRestartCode
     $plan = Resolve-Plan $cli
+    $PassRestart = $plan.PassRestartCode
 
     Invoke-AppxRemoval -Patterns $plan.Appx
 

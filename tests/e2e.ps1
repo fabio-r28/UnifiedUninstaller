@@ -85,6 +85,16 @@ Assert (-not (Test-Path "$env:PUBLIC\Desktop\WuuE2E Tool.lnk")) 'portable shortc
 $r = Invoke-Exe '-PortablePath "C:\Program Files","C:\Users\*\AppData\Local"'
 Assert ($r.Code -eq 1 -and (Test-Path 'C:\Program Files')) 'protected folders refused'
 
+# 8. UninstallArguments from JSON, and exit code 3010 with PassRestartCode
+Set-Content "$root\args.cmd" "@echo %*> $root\args.txt`r`n@reg delete `"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\WuuE2EArgs`" /f >nul`r`n@exit /b 3010"
+New-ArpEntry 'WuuE2EArgs' @{ DisplayName = 'WuuE2E Args App'; UninstallString = "`"$root\args.cmd`" /remove" }
+Set-Content "$root\args.json" '{ "Silent": true, "PassRestartCode": true, "Software": [ { "Name": "WuuE2E Args*", "UninstallArguments": "/quiet /norestart" } ] }'
+$r = Invoke-Exe "-InputFile `"$root\args.json`""
+Assert ($r.Code -eq 3010) 'restart needed with PassRestartCode -> exit code 3010'
+Assert ((Get-Content "$root\args.txt" -Raw) -match '/remove /quiet /norestart') 'UninstallArguments passed to the uninstaller'
+$r = Invoke-Exe '-SoftwareName "NoSuchApp*" -PassRestartCode -WhatIf'
+Assert ($r.Code -eq 0) '-PassRestartCode accepted on the command line'
+
 Remove-Item $root, "$env:PUBLIC\Desktop\WuuE2E Other.lnk" -Recurse -Force -ErrorAction SilentlyContinue
 if ($failures) { throw "$failures end-to-end check(s) failed." }
 Write-Host 'All end-to-end checks passed.' -ForegroundColor Green
